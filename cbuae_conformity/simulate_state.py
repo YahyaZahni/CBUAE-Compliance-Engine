@@ -33,18 +33,31 @@ class Ids:
         return f"{self.prefix}-{self.n:05d}"
 
 
+GENERIC = {"REPORT-READ", "FILE-SHARE"}
+
+
+def project_pool(cfg: Config):
+    """Entitlements a project may need: business applications, never privileged and never the generic read rights."""
+    return sorted(e for e in cfg.entitlements.entitlement if not cfg.ent_privileged[e] and e not in GENERIC)
+
+
 def plausible_extras(cfg: Config, role):
     """Entitlements a person in this role may legitimately be granted with approval: other baselines in the same
     business function plus generic read entitlements, excluding SoD conflicts and privileged entitlements."""
     fn = cfg.role_function[role]
-    pool = set().union(*[cfg.roles[r] for r in cfg.roles if cfg.role_function[r] == fn]) | {"REPORT-READ", "FILE-SHARE"}
+    pool = set().union(*[cfg.roles[r] for r in cfg.roles if cfg.role_function[r] == fn]) | GENERIC
     base = cfg.roles[role]
     return sorted(e for e in pool - base if not cfg.ent_privileged[e] and not (cfg.conflicts(e) & base))
 
 
 def simulate_state(people: pd.DataFrame, cfg: Config, start: pd.Timestamp, end: pd.Timestamp, seed: int,
-                   grant_baseline: bool = True):
-    """people: user_id, role, start, termination (NaT if still employed). Returns dict of state tables."""
+                   grant_baseline: bool = True, projects: pd.DataFrame = None):
+    """people: user_id, role, start, termination (NaT if still employed). projects: identity, project, start, end
+    (project team membership, optional). Returns dict of state tables.
+
+    Access outside the role baseline has two legitimate reasons, both approved: the person's business function (about
+    30% of people hold one such entitlement) and a project assignment (the team shares one or two entitlements, granted
+    at the start of the assignment and revoked at its end)."""
     rng = np.random.default_rng(seed)
     n_weeks = max(2, (end - start).days // 7)
 
@@ -55,7 +68,7 @@ def simulate_state(people: pd.DataFrame, cfg: Config, start: pd.Timestamp, end: 
                                     minutes=int(rng.integers(480, 1020)))
     ev_id, apr_id = Ids("IAM"), Ids("APR")
     events, approvals, identities = [], [], []
-    cia, owner_role = cfg.cia_assets, cfg.asset_owner_role
+    cia = cfg.cia_assets
 
     def approve(identity, ent, grant_time, approvers):
         aid = apr_id()
@@ -74,8 +87,10 @@ def simulate_state(people: pd.DataFrame, cfg: Config, start: pd.Timestamp, end: 
         events.append({"event_id": ev_id(), "time": t, "event": "grant", "identity": identity, "entitlement": ent,
                        "approval_id": aid, "owner": ""})
 
+    own = {}      # identity -> every entitlement the person was ever given, to keep the baseline free of SoD conflicts
     for p in people.itertuples():
         ident = f"U:{p.user_id}"
+        own[ident] = set(cfg.roles[p.role])
         t0 = max(p.start, start - pd.Timedelta(days=1)) + pd.Timedelta(hours=9)
         identities.append({"identity": ident, "kind": "human", "account_name": p.user_id, "role": p.role,
                            "hr_start": p.start, "hr_termination": p.termination})
@@ -91,7 +106,9 @@ def simulate_state(people: pd.DataFrame, cfg: Config, start: pd.Timestamp, end: 
                 # first weeks" is not a tell for a planted grant
                 tg = working_time(n_weeks - 2)
                 if tg > t0 and (pd.isna(p.termination) or tg < p.termination - pd.Timedelta(days=14)):
-                    grant(ident, extras[int(rng.integers(len(extras)))], tg, extra=True)
+                    e = extras[int(rng.integers(len(extras)))]
+                    own[ident].add(e)
+                    grant(ident, e, tg, extra=True)
         if pd.notna(p.termination):  # conforming leaver: disabled on the termination day or next business day
             lag = pd.Timedelta(hours=int(rng.integers(17, 20))) if rng.random() < 0.85 else pd.Timedelta(days=1, hours=10)
             td = p.termination + lag
@@ -100,14 +117,33 @@ def simulate_state(people: pd.DataFrame, cfg: Config, start: pd.Timestamp, end: 
             events.append({"event_id": ev_id(), "time": td, "event": "account_disable", "identity": ident,
                            "entitlement": "", "approval_id": "", "owner": ""})
 
+    # project access: granted with approval when a member joins the team, revoked on the last day of the assignment
+    needs, leaves = {}, dict(zip("U:" + people.user_id, people.termination))
+    for m in projects.sort_values(["start", "identity"]).itertuples() if projects is not None and grant_baseline else []:
+        if m.project not in needs:
+            needs[m.project] = list(rng.choice(project_pool(cfg), int(rng.integers(1, 3)), replace=False))
+        t_in = max(m.start, start - pd.Timedelta(days=1))
+        t_in += pd.Timedelta(days=(7 - t_in.weekday()) % 7 if t_in.weekday() >= 5 else 0, minutes=int(rng.integers(480, 1020)))
+        t_out = m.end + pd.Timedelta(hours=17, minutes=int(rng.integers(0, 60)))
+        if m.identity not in own or (pd.notna(m.end) and m.end < start) or (pd.notna(leaves[m.identity]) and leaves[m.identity] <= t_in):
+            continue
+        for e in needs[m.project]:
+            if e not in own[m.identity] and not cfg.conflicts(e) & own[m.identity] and rng.random() < 0.8:
+                own[m.identity].add(e)
+                grant(m.identity, e, t_in, extra=True)
+                if pd.notna(m.end) and t_out < end:
+                    events.append({"event_id": ev_id(), "time": t_out, "event": "revoke", "identity": m.identity,
+                                   "entitlement": e, "approval_id": "", "owner": ""})
+
     # non-human identities with an accountable owner who is an active employee (POL-IM-03)
     def active_people(at, roles):
         m = people.role.isin(roles) & (people.start <= at) & (people.termination.isna() | (people.termination > at))
         return people[m]
 
     for kind, items in NONHUMAN.items():
-        n = cfg.settings["sample"]["service_accounts" if kind == "service_account" else "ai_agents"]
-        for name, ents in items[:n]:
+        for j in range(cfg.institution["service_accounts" if kind == "service_account" else "ai_agents"]):
+            name, ents = items[j % len(items)]
+            name += f"-{j // len(items) + 1:02d}" if j >= len(items) else ""      # svc-backup, svc-backup-02, ...
             ident = f"{'S' if kind == 'service_account' else 'A'}:{name}"
             t = start - pd.Timedelta(days=1) + pd.Timedelta(hours=10)
             cand = active_people(start, OWNER_POOL[kind])

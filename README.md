@@ -1,83 +1,136 @@
-# CBUAE conformity engine: Steps 1 to 4
+# CBUAE conformity engine
 
 Prototype for the MSc thesis *LLM- and GNN-Based Continuous Conformity Assessment of UAE Financial Institutions
-Against CBUAE Requirements* (Yahya Zahni, University of Wollongong in Dubai). It checks whether a Licensed Financial
-Institution conforms to the access-control and network-security requirements of the CBUAE Operational Risk
-Management Regulation (Circular C 1/2026, Articles 7 and 8), using public information only.
+Against CBUAE Requirements* (Yahya Zahni, University of Wollongong in Dubai).
 
-This README describes what each step does, how to run it, what the results are, what the review of 10 November 2026
-found and fixed, and what the work cannot yet claim. The first section is a one-page progress summary.
+Every week, the engine checks whether a financial institution conforms to the access-control and network-security
+requirements of the CBUAE Operational Risk Management Regulation (Circular C 1/2026, Articles 7 and 8). It reads the
+institution's policy and its logs, decides for every person, account, firewall rule and server whether it conforms, and
+hands an auditor each finding together with the evidence behind it. It uses public information only: no bank's data is in
+this project.
 
-## Progress summary (as of 12 November 2026)
+[Results](#results) · [How it works](#how-it-works) · [Status](#status) · [Run it](#run-it) ·
+[The eight steps](#the-eight-steps) · [Differences from the plan](#what-differs-from-the-plan) ·
+[Errors found on the way](#errors-found-and-fixed-on-the-way) · [Limits](#limits) ·
+[Data and licences](#data-and-licences) · [Layout](#layout)
 
-**In one sentence:** the end-to-end pipeline for Steps 1 to 4 is built, tested and reproducible with one command on a
-synthetic sample; the experiments that answer the research questions (LLM runs for RQ1, real public data for RQ2)
-have not been run yet.
+## Results
 
-| Step | What it does | Status |
+**Research question.** To what extent can a hybrid AI approach identify violations of selected Circular C 1/2026
+requirements more accurately and sooner than periodic rule-based assessment?
+
+**Answer.** In the experiments it is clearly more accurate and much sooner, at the price of some false alarms. On an
+institution of 1,000 people composed from public datasets, the engine found 99% of the nonconforming cases. The same rules
+without AI found 78%, a quarterly audit 39%. The engine reported a new nonconformity after 6 days (median), the audit after
+54 days, and the audit never saw four in ten of them.
+
+**Hypothesis.** The thesis expected the engine to identify violations more accurately *and* with fewer incorrect findings
+than the baseline. The first part holds. The second does not: in eight weeks the engine raised 25 incorrect findings, the
+quarterly audit 7 and weekly rules none. Of the 25, 20 come from judging whether access is justified and 5 from the traffic
+classifier. The only rule that catches unjustified access at all, reporting every entitlement outside the role baseline, would
+have raised 320.
+
+| System, 8 test weeks, 39,513 cases | Precision | Recall | F1 (95% interval) | MCC | Incorrect findings to clear | Median days until reported | Violation days unnoticed |
+|---|---|---|---|---|---|---|---|
+| **Engine** (rules + models, weekly) | 0.972 | 0.994 | **0.983** (0.974 to 0.990) | 0.982 | 25 | 6.0 | 9% |
+| Rules only, weekly | 1.000 | 0.781 | 0.877 (0.850 to 0.903) | 0.877 | 0 | 5.7 | 12% |
+| Quarterly audit (snapshot) | 0.981 | 0.394 | 0.562 (0.515 to 0.609) | 0.608 | 7 | 54.4 | 63% |
+| Quarterly audit that replays the whole quarter | 0.859 | 0.399 | 0.545 (0.490 to 0.587) | 0.568 | 69 | 52.4 | 63% |
+
+*Median days* counts the nonconformities a system reported at all. The audits' *incorrect findings* are outdated ones: the
+nonconformity had ended, but the finding stands until the next audit. The engine is right where the rules alone are wrong in 545
+cases, and wrong where they are right in 80 (McNemar's test, p < 0.0001; also with one vote per person or asset).
+
+![Share of nonconformities reported over time, by system](outputs/figures/time_to_identify.png)
+
+Two different things cause the gain. **Sooner** comes from assessing every week instead of every quarter; the rules alone
+achieve it too. **More accurate** comes from the models, and only for the two of 13 technical criteria that a rule cannot
+decide: access that the holder's role does not justify, and cleartext traffic hidden on the port of an encrypted service.
+
+### Results of the parts
+
+| Part | Question | Result | For comparison |
+|---|---|---|---|
+| LLM reads the policy (RQ1) | Does the policy set an obligation on each of 16 topics? | F1 0.78, kappa 0.77, no false alarm | Keyword baseline: F1 0.43, kappa 0.39 |
+| LLM writes rules (RQ1) | Does it translate policy clauses into correct rules? | 11 of 12 rules pass the automatic checks; 9 of the 11 decide exactly like the hand-written rules | The other two misread a detail, see [Step 3](#step-3-the-llm-reads-the-policy-rq1) |
+| Graph neural network (RQ2) | Is approved access justified by role, peers and use? | F1 0.92 | Same-role peers 0.77, any peer group 0.92, **a model without a graph 0.96** |
+| Traffic classifier | Is the traffic on an encrypted port really encrypted? | F1 0.82 together with the rule | Rule alone 0.67; **in a network it was not trained on, hardly better than chance** |
+| Evidence check | Does the engine notice that a log has gaps? | 0 unfounded "conforming" verdicts during planted outages | 1,836 without the check |
+| Traceability | Can every determination be recomputed from the stored versions? | 132,852 of 132,852 | |
+
+### Read these numbers with care
+
+- **The violations are planted and the access data is simulated.** No public dataset contains entitlements, approvals or
+  firewall rules. People, roles, teams, leavers and logons come from a published dataset that is itself synthetic (CERT),
+  and the traffic was recorded in two test networks. The results show how the methods compare under controlled conditions,
+  not how the engine would perform in a bank.
+- **For 11 of the 13 criteria the rules are right by definition.** The answer key and the rules state the same condition,
+  so their perfect score is a check of the software and not a finding.
+- **The graph does not earn its place on this data.** A model that only sees which share of a person's peers holds an
+  entitlement does better than the GNN. The simulator grants access by role, function and project, which favours such a
+  model. On real access decisions the GNN was the best method, but every method was weak there
+  ([Step 4](#step-4-who-may-access-what-rq2)).
+- **No person has validated the output yet.** The blind workbooks for an auditor and for a second annotator are ready;
+  see [what is still open](#status).
+
+## How it works
+
+```mermaid
+flowchart LR
+  P["Policy of the<br/>institution"] --> L["LLM<br/>which topics are covered?<br/>clause to rule"]
+  C["CBUAE articles<br/>29 criteria"] --> L
+  L --> R["Rules (Rego)<br/>checked automatically,<br/>approved by a person"]
+  E["Logs, entitlements,<br/>firewall rules<br/>(OCSF events)"] --> R
+  E --> G["Graph neural network<br/>is this access justified?"]
+  E --> X["Traffic classifier<br/>is this flow cleartext?"]
+  E --> S["Evidence check<br/>are the logs complete?"]
+  R --> D["One determination per<br/>criterion, entity and week:<br/>conforming, nonconforming,<br/>insufficient evidence"]
+  G --> D
+  X --> D
+  S --> D
+  D --> F["Findings<br/>evidence, confidence,<br/>explanation, versions<br/>(NIST OSCAL)"]
+  F --> A["Auditor"]
+```
+
+Rules decide whatever a rule can decide. Models are used only for the two questions a rule cannot answer. A model never has
+the last word unseen: its findings carry a lower confidence and an explanation, and everything a finding rests on is listed
+with it.
+
+## Status
+
+All eight steps of the methodology chapter are implemented and tested. [A few choices differ from the
+chapter](#what-differs-from-the-plan).
+
+| Step | What it does | Main result |
 |---|---|---|
-| 1. Decide what to check | In-scope CBUAE sub-articles (verbatim), a fictional institution policy, 29 assessment criteria | complete |
-| 2. Gather evidence, create the answer key | Dataset loaders, entity resolution, OCSF events, planted nonconformities, answer key, time split | complete; verified on the built-in sample only |
-| 3. LLM reads the policy | Coverage check, clause-to-rule translation, validator, reviewer UI, reference rules, keyword baseline | built and tested; **no LLM results yet** |
-| 4. Who has access to what | Rules for clear-cut access criteria, graph neural network for least privilege, baselines, McNemar | runs end to end; **the GNN does not beat the baselines on the sample** |
-| 5. Traffic classifier (NW-05) | Detect cleartext traffic disguised on an encrypted service's port | not started |
-| 6. Insufficient evidence | Decide when evidence is too thin to give a determination | not started |
-| 7. Time to identify (RQ4) | Compare continuous assessment with periodic audit | not started |
+| 1. Define the criteria | 13 technical and 16 document-level criteria from the regulation text | Catalogue in Excel and NIST OSCAL |
+| 2. Build evidence and answer key | Two institutions as OCSF events, planted nonconformities, an answer for every case | 0 planted cases fail to show, 0 unexplained ones |
+| 3. LLM reads the policy | Coverage check and clause-to-rule translation | F1 0.78 against 0.43 for keywords |
+| 4. Access | Rules, graph neural network, peer-group baselines, real access decisions | F1 0.92; a simpler model reaches 0.96 |
+| 5. Network | Port rules plus a traffic classifier | F1 0.82 against 0.67; does not transfer between networks |
+| 6. Determinations | Combines everything, with confidence and "insufficient evidence" | 0 unfounded "conforming" verdicts in planted outages |
+| 7. Comparison | Engine, rules only, two kinds of quarterly audit | F1 0.98, 0.88, 0.56, 0.55 |
+| 8. Findings and governance | OSCAL export, explanations, fact-checked summaries, versions, drift | Every determination reproduced |
 
-**Code so far.** About 3,800 lines of Python in 22 modules (`cbuae_conformity/`, `catalogue/`), 9 hand-written Open
-Policy Agent (Rego) rule files, 32 Python tests and 30 seeded Rego tests, all passing. `python reproduce.py` rebuilds
-every output from scratch in about 3 minutes.
+**Still open, because it takes other people:**
 
-**Headline results (synthetic sample, for pipeline validation only, not thesis findings):**
-
-| What was measured | Result |
-|---|---|
-| Reference rules vs. answer key, 11 clear-cut criteria, 26 weeks | 19,241 cases, 0 false positives, 0 misses |
-| Reference rule NW-05 (encryption in transit) | Precision 1.00, recall 0.50; the misses are the disguised-cleartext cases left for Step 5 |
-| Keyword baseline, policy coverage (RQ1 baseline), test versions | F1 0.43, Cohen's kappa 0.39; 0 of 9 hollow topics detected |
-| Seven clear-cut access criteria on the test weeks | Precision and recall 1.00 |
-| Least privilege (AC-06), F1 on test weeks | Function-peer baseline 0.87, role-peer baseline 0.67, **GNN 0.52 ± 0.06** (5 seeds) |
-
-**What the results mean.** The rule engine and evidence pipeline work as designed. The keyword baseline is weak on
-policy topics that are mentioned but hollow, which is where the LLM is expected to help (RQ1). The GNN currently loses
-to a simple baseline. On the sample this is partly by construction, because the generator defines "justified access"
-the same way the function-peer baseline measures it. The GNN is also unstable across seeds, which must be fixed
-before the real-data run.
-
-**Next steps, in order:**
-1. Run Step 3 with a named LLM (coverage and rule translation) and report it against the keyword baseline (RQ1).
-2. Prepare and load the real public datasets (CERT r6.2, LANL, UQ NetFlow v3), see Step 2 below.
-3. Stabilise the GNN (more negatives, ranking-based threshold, early stopping) and evaluate it on real data and on
-   the Amazon Employee Access data (RQ2).
-4. Get a second annotator for the 41 policy versions and report agreement.
-5. Steps 5 to 7.
-
-## Repository and branches
-
-| Branch | Purpose |
-|---|---|
-| `dev` | Active development; all work so far is here |
-| `staging` | Code that has been run end to end and checked, ready for review |
-| `main` | Reviewed, thesis-ready versions |
-
-Not committed (see `.gitignore`):
-- `data/`: every dataset, generated evidence, answer key, LLM call log and experiment output. All of it is rebuilt
-  by `python reproduce.py`, and the result figures are copied into this README.
-- `docs/`: the unpublished thesis chapters.
-- `bin/`: the Open Policy Agent binary, which you download for your OS (see below).
+1. *Approval of the rules.* The hand-written reference rules stand in for auditor-approved ones. An auditor should review
+   them (`python -m cbuae_conformity.step3 review` for generated rules, `governance approve` for the reference rules).
+2. *Validation of findings.* `data/step8/validation/auditor_cases_*.xlsx` holds 63 cases for a blind review. Once it is
+   filled in, `python -m cbuae_conformity.validation score auditor FILE.xlsx` reports Cohen's kappa.
+3. *Second annotator.* The answer key of the 21 policy versions rests on one annotator.
+   `annotator_policy_topics_*.xlsx` in the same folder holds the 336 topics to label.
 
 ## Run it
 
-Setup, once (Python 3.13 from python.org; on Windows tick "Add python.exe to PATH" in the installer).
-
-Get the code:
+Setup, once (Python 3.13 from python.org; on Windows tick "Add python.exe to PATH" in the installer):
 
 ```bash
 git clone -b dev https://github.com/YahyaZahni/CBUAE-Compliance-Engine.git cbuae-conformity
 cd cbuae-conformity
 ```
 
-Windows, in PowerShell inside the `cbuae-conformity` folder:
+Windows, in PowerShell:
 
 ```powershell
 python -m venv .venv
@@ -89,329 +142,347 @@ curl.exe -L -o bin\opa.exe https://github.com/open-policy-agent/opa/releases/dow
 python reproduce.py
 ```
 
-macOS or Linux, in a terminal inside the folder:
+macOS 14 or later on Apple silicon, or Linux (PyTorch has no build for Intel Macs):
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 # Linux without an NVIDIA GPU only, to avoid a 3 GB CUDA download:
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 mkdir -p bin
 curl -L -o bin/opa https://github.com/open-policy-agent/opa/releases/download/v1.4.2/opa_darwin_arm64_static
-#   Intel Mac: opa_darwin_amd64     Linux: opa_linux_amd64_static
+#   Linux: opa_linux_amd64_static instead of opa_darwin_arm64_static
 chmod +x bin/opa
 python reproduce.py
 ```
 
-`python reproduce.py` rebuilds every output of Steps 1-4 and runs all checks (about 3 minutes); it ends with
-"All stages completed." Add `--no-gnn` to skip Step 4 if PyTorch will not install. Activate the environment again
-(`.venv\Scripts\Activate.ps1` or `source .venv/bin/activate`) in every new terminal before running anything.
+`python reproduce.py` builds the synthetic sample institution, runs all eight steps on it and then all checks. It needs no
+downloads and no LLM, takes about 4 minutes on a laptop with 16 threads, and ends with "All stages completed".
+Generated data goes to `data/`, which is not in the repository. On the sample, Step 7 should print an F1 of 0.957 for the
+engine, 0.898 for the rules only, 0.566 for the quarterly audit and 0.536 for the audit of the whole quarter. The figures of
+the learned models can differ slightly with other library versions.
 
-`reproduce.py` runs these commands in order; each can also be run alone.
+**The institution composed from public datasets** (the results above) needs two archives that only download through a
+button on their pages. Save both, with their file names, in `data/downloads/netflow/`:
+[NF-UNSW-NB15-v3](https://rdm.uq.edu.au/files/abd2f5d8-e268-4ff0-84fb-f2f7b3ca3e8f) and
+[NF-CSE-CIC-IDS2018-v3](https://rdm.uq.edu.au/files/4ac221b1-6bd6-42b1-bdf7-03f4fc7efb22). The other two datasets are
+downloaded automatically (about 140 MB). Then:
 
 ```bash
-python catalogue/build_catalogue.py                 # Step 1 -> outputs/step1/
-python -m cbuae_conformity.pipeline sample          # Step 2 -> data/raw_sample/, data/processed/evidence/
-python -m cbuae_conformity.step3 inputs             # Step 3 -> data/processed/rule_inputs/, reference rules scored
-python -m cbuae_conformity.step3 coverage --no-llm  # Step 3 -> keyword baseline for the coverage check
-python -m cbuae_conformity.step4                    # Step 4 -> data/step4/
-python -m pytest -q tests                           # 32 tests
-bin/opa test --v1-compatible rules/cbuae rules/tests   # 30 seeded Rego tests
+python reproduce.py --public        # both institutions, about 16 minutes after the downloads
 ```
 
-Generated outputs under `data/` are not in the repository. Run `python reproduce.py` once to create them. The
-figures quoted below are copied from those files. The Step 1 deliverables in `outputs/step1/` are committed.
+**Single steps.** Every command works on the sample, or with `--data public` on the composed institution.
 
-## Step 1: what is checked
+```bash
+python catalogue/build_catalogue.py               # Step 1 -> outputs/step1/
+python -m cbuae_conformity.pipeline sample        # Step 2 -> data/raw_sample/, data/processed/
+python -m cbuae_conformity.step3 inputs           # Step 3, what the rules get to see, and the reference rules
+python -m cbuae_conformity.step3 coverage         # Step 3, LLM against keyword baseline (--no-llm: baseline only)
+python -m cbuae_conformity.step4                  # Step 4 ... step8 -> data/step4/ ... data/step8/
+python -m cbuae_conformity.governance verify      # recompute every determination and compare with the record
+python -m cbuae_conformity.governance impact      # which rules rest on a text or table that has changed?
+python -m cbuae_conformity.figures                # figures of this README
+python -m pytest -q tests
+bin/opa test --v1-compatible rules/cbuae rules/tests
+```
 
-The scope is Art. 8.6 (the policy must address nine topics), Art. 8.6.3 (access controls, identity management,
-protection of Critical Information Assets, network security, plus four measures checked at document level only),
-Art. 7.4.2 (segregation of duties), the first half of Art. 7.4.5 (safeguards for access to and use of assets) and
-Art. 8.3 (confidentiality in transit). The regulation text in `catalogue/cbuae_requirements.json` was re-verified
-word for word against the CBUAE Rulebook on 10 November 2026.
+**With an LLM.** Set a provider and a model, then run the three commands. Claude through an existing Claude Code
+subscription, any OpenAI-compatible server (for example a local Ollama model) and the Anthropic API are supported:
 
-Assessment works at two levels: the CBUAE sub-article says what must exist, and the institution's own policy clause
-says how. Each of the 29 criteria in `catalogue/criteria.json` links a sub-article to a policy clause, a pass
-condition, the evidence, an assessment method (NIST SP 800-53A EXAMINE or TEST) and a checker. One case is one
-criterion, one entity, one week.
+```bash
+export LLM_PROVIDER=claude_cli LLM_MODEL=claude-sonnet-5-6                    # Claude Code, signed in with `claude auth login`
+export LLM_PROVIDER=openai OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_API_KEY=ollama LLM_MODEL=qwen2.5:14b-instruct
+export LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=... LLM_MODEL=<model>
 
-| ID | Criterion | CBUAE | Checker |
+python -m cbuae_conformity.step3 coverage         # 41 calls
+python -m cbuae_conformity.step3 translate        # 12 calls; then `step3 evaluate`, and `step3 review` to approve rules
+python -m cbuae_conformity.step8 --llm            # 26 calls, summaries of findings
+```
+
+In PowerShell write `$env:LLM_PROVIDER="claude_cli"` and so on. Every answer is kept in `data/llm_runs/`. If a usage limit
+interrupts a run, repeat the command: only missing answers are asked for. `LLM_PROVIDER=replay` recomputes the results from
+that log without calling a model, which is what `reproduce.py` does when the log exists. Through Claude Code the temperature
+cannot be set to 0, so the log is what makes these results repeatable. The log of the results above is not in the repository;
+without one, `reproduce.py` leaves the LLM parts out, and `outputs/` then holds a report without LLM texts (`git restore outputs`
+brings the published one back). Records of the composed institution are never sent to an LLM.
+
+## The eight steps
+
+### Step 1: what is checked
+
+The scope is Art. 8.6 (nine topics a policy must address), 8.6.3 (access control, identity management, network security and
+more), 7.4.2 (segregation of duties), the first half of 7.4.5 (safeguards for access to assets) and 8.3 (confidentiality in
+transit). The article says what must exist, the institution's own policy says how. Each criterion in
+[criteria.json](catalogue/criteria.json) links an article to a policy clause, a pass condition, the evidence and a checker.
+One case is one criterion, one entity, one week.
+
+| ID | Criterion | CBUAE article | Checked by |
 |---|---|---|---|
-| AC-01 | Segregation of duties | 7.4.2, 8.6.3 | rule |
-| AC-02 | Leavers disabled within one business day, no use afterwards | 8.6.3, 7.4.5 | rule |
+| AC-01 | Nobody holds two conflicting entitlements (segregation of duties) | 7.4.2, 8.6.3 | rule |
+| AC-02 | Leavers are disabled within one business day and do not log on afterwards | 8.6.3, 7.4.5 | rule |
 | AC-03 | Service accounts and AI agents have an owner who is an active employee | 8.6.3 | rule |
 | AC-04 | Entitlements outside the role baseline are approved before the grant | 8.6.3, 7.4.5 | rule |
 | AC-05 | Entitlements unused for 90 days are removed | 8.6.3, 7.4.5 | rule |
-| AC-06 | Access is justified by the holder's role (least privilege) | 7.4.5, 8.6.3 | rule + GNN |
-| AC-07 | Privileged access to Critical Information Assets approved by owner and CISO first | 8.6.3, 7.4.5 | rule |
-| AC-08 | Critical Information Assets accessed only by entitled identities | 7.4.5, 8.6.3 | rule |
+| AC-06 | Access is justified by the holder's role (least privilege) | 7.4.5, 8.6.3 | rule + graph neural network |
+| AC-07 | Privileged access to Critical Information Assets is approved by the asset owner and the CISO | 8.6.3, 7.4.5 | rule |
+| AC-08 | Critical Information Assets are accessed only by entitled identities | 7.4.5, 8.6.3 | rule |
 | NW-01 | No firewall rule permits a prohibited service | 8.6.3 | rule |
-| NW-02 | No ANY rule into the DATABASE or MANAGEMENT zone | 8.6.3 | rule |
+| NW-02 | No ANY rule into the database or management zone | 8.6.3 | rule |
 | NW-03 | Firewall rules follow the zone matrix | 8.6.3 | rule |
 | NW-04 | Observed traffic follows the zone matrix | 8.6.3 | rule |
-| NW-05 | Connections to Critical Information Assets are encrypted | 8.6.3, 8.3 | rule + ML (Step 5) |
-| DOC-8.6.x (16) | The policy addresses each Art. 8.6 topic and each 8.6.3 measure | 8.6 | LLM |
+| NW-05 | Connections to Critical Information Assets are encrypted | 8.6.3, 8.3 | rule + traffic classifier |
+| DOC (16) | The policy addresses each topic of Art. 8.6 and each measure of 8.6.3 | 8.6 | LLM |
 
-Outputs in `outputs/step1/`: `CBUAE_Criteria_Catalogue.xlsx` (criteria, regulation text, policy clauses, annexes,
-out-of-scope list), `oscal/cbuae_orm_catalog.json` (NIST OSCAL 1.1.3, validated against NIST's schema) and
-`Sample_LFI_ICT_Cybersecurity_Policy.docx` (the fictional "Example Finance LFI" policy, 28 clauses).
+Outputs: [catalogue in Excel](outputs/step1/CBUAE_Criteria_Catalogue.xlsx), [catalogue in OSCAL](outputs/step1/oscal/cbuae_orm_catalog.json)
+(valid against NIST's schema) and [the policy](outputs/step1/Sample_LFI_ICT_Cybersecurity_Policy.docx) of the fictional
+"Example Finance LFI".
 
-## Step 2: evidence and answer key
+### Step 2: evidence and answer key
 
-The pipeline reads three public datasets in their published formats (CERT Insider Threat r6.2 for staff and
-workstation logons, LANL for server authentications, UQ NetFlow v3 for traffic), resolves their identities and hosts
-into one institution, and writes everything as OCSF 1.6.0 events. No public dataset contains entitlements, approvals,
-owners of non-human identities or firewall rules, so that state is simulated, conforming by construction, in plain
-CSV files that a real export could replace. Nonconformities are then planted, 12 per technical criterion, and an
-answer key is computed for every case.
+| | Sample (built in) | Composed institution (`--data public`) |
+|---|---|---|
+| People | 160, generated | 1,000 with job titles, teams, 111 leavers and workstation logons from CERT r6.2 |
+| Traffic | generated flows | 151,073 flows with the statistics of labelled flows from CSE-CIC-IDS2018 and UNSW-NB15 (NetFlow v3) |
+| Entitlements, approvals, owners, firewall rules, server logons | simulated | simulated |
+| Events (OCSF 1.6.0) | 72,425 | 527,685 |
+| Nonconforming cases | 1,336 planted, 413 side effects | 3,788 planted, 1,081 side effects |
+| Purpose | try every step without downloads | the results of this README |
 
-| Path under `data/processed/evidence/` | Content |
-|---|---|
-| `ocsf/*.jsonl.gz` | Authentication (3002), User Access Management (3005), Account Change (3001), Network Activity (4001). Every event is validated against the OCSF schema; flows carry no application label |
-| `state/*.csv` | Weekly snapshots of entitlements, identities and firewall rules; firewall change log, approvals, HR, identity registry |
-| `policy/` | Policy clause repository and 41 policy versions for the coverage check |
-| `truth/` | Answer keys, the list of planted nonconformities, and the hidden application label per flow. **Checkers never read this folder** |
-| `periods.csv`, `summary.json` | 26 weekly periods split by time into train (13), validation (5), test (8); run summary |
+Both cover 26 weeks, split by time: weeks 1 to 13 for training, 14 to 18 for validation, 19 to 26 for testing. The
+simulated state conforms by construction; nonconformities are then planted and an answer is computed for every case. The
+checkers never read the folder with the answers (`truth/`). Planted records use the same identifiers, formats and timing
+as ordinary ones, and each planted flow takes the statistics of a recorded flow that is used only once.
 
-Sample run: 160 people, 12 service accounts, 4 AI agents, 26 weeks; 43,991 authentication, 583 entitlement, 233
-account and 39,027 network events; 23,254 technical cases, of which 1,615 are nonconforming (1,329 from the 156
-planted nonconformities, 286 side effects of them, 0 unexplained).
+### Step 3: the LLM reads the policy (RQ1)
 
-To use the real datasets, place them as below and run `python -m cbuae_conformity.pipeline run --raw data/raw`.
+**Coverage.** The LLM (Claude Sonnet, `claude-sonnet-5-6`) reads a policy and says for each of 16 topics whether a clause sets
+a concrete obligation, citing the clause. The test material is 21 versions of the policy in which topics were removed, made
+hollow (named, but without an obligation) or reworded and moved.
 
-```
-data/raw/cert/LDAP/YYYY-MM.csv, data/raw/cert/logon.csv   CERT r6.2      https://doi.org/10.1184/R1/12841247.v1
-data/raw/lanl/auth.txt                                    LANL (Kent, 2015)  https://csr.lanl.gov/data/cyber1/
-data/raw/netflow/*.csv                                    UQ NetFlow v3  https://staff.itee.uq.edu.au/marius/NIDS_datasets/
-```
+![Share of policy topics judged correctly, by kind of edit](outputs/figures/policy_reading.png)
 
-Leave `data/raw/crosswalk/` and `data/raw/iam/` out: the pipeline creates both on the first run (the join between
-the datasets and the simulated institution state) and reuses them afterwards, so delete them to recompose.
-
-The raw downloads cannot be dropped in unchanged. Three things have to be prepared first, and none of them is
-automated yet:
-
-1. **Size.** The loaders read each file whole into memory. LANL `auth.txt` holds about 1.6 billion events (roughly
-   70 GB unpacked) and must be cut down to a subset of a few million rows: user accounts only (names starting with
-   `U`, not computer accounts ending in `$`) and a sample of users. One NetFlow v3 file is enough; NF-UNSW-NB15-v3
-   is the smallest and its internal address ranges are already recognised.
-2. **Roles.** CERT's LDAP roles (Salesman, ProductionLineWorker and so on) are not the institution's roles in
-   `config/role_entitlements.csv`. Planting nonconformities looks each person's role up in that file and stops on an
-   unknown one, so the `role` column of the LDAP files has to be mapped onto the institution's 18 roles first. The
-   mapping is an assumption of the study and should be saved and reported like the crosswalk.
-3. **Time window.** Weekly periods run from the first to the last authentication. CERT covers about 17 months, LANL
-   58 days, a NetFlow capture a few days; LANL and NetFlow are moved to start on the first CERT Monday. Unless CERT
-   is cut to the same weeks, every week after the eighth has no server activity, and entitlements then read as
-   unused (AC-05). Eight or nine weeks give a split of about 4 / 2 / 3 weeks.
-
-After the run, check `data/processed/evidence/summary.json`: `injection_shortfall` and `injections_not_surfacing`
-should be empty, and `nonconforming_by_source` shows how many nonconforming cases are `natural`, meaning produced by
-the composition and not planted.
-
-## Step 3: the LLM reads the policy (RQ1)
-
-**Coverage check.** For each of the 16 topics the model says whether the policy contains a clause with a concrete
-obligation and cites clause ids. Citations are verified; an "addressed" answer with no real citation is downgraded.
-The test material is 41 policy versions in which topics are removed, hollow (mentioned with no obligation) or
-relocated (reworded without the usual keywords and moved under another heading, so still addressed).
-
-**Rule translation.** For each technical criterion the model receives the CBUAE text, the policy clause, the pass
-condition and the input contract (`rules/INPUT_CONTRACT.md`) and returns an Open Policy Agent rule. A deterministic
-validator gates it: JSON shape, package name, no forbidden built-ins, only contract fields, compiles, flags the right
-entities on 30 hand-written seeded cases, and assesses exactly the entity each case is about. Rules that pass go to
-the reviewer UI, where a person approves or rejects each one; decisions are logged with reviewer, time, comment and
-the SHA-256 of the rule.
-
-**Reference rules** in `rules/cbuae/` are hand-written from the same clauses. They are the yardstick for generated
-rules and the rule-only baseline for the final comparison.
-
-```bash
-export LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=... LLM_MODEL=<model>         # or, for a local model:
-export LLM_PROVIDER=openai OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_API_KEY=ollama LLM_MODEL=qwen2.5:14b-instruct
-python -m cbuae_conformity.step3 coverage            # LLM against the keyword baseline
-python -m cbuae_conformity.step3 translate           # candidates + validator report -> data/step3/rule_candidates/
-python -m cbuae_conformity.step3 evaluate            # behaviour of validated rules on the evidence
-python -m cbuae_conformity.step3 review              # approve or reject at http://127.0.0.1:5000
-python -m cbuae_conformity.step3 evaluate --rules approved
-```
-
-On Windows PowerShell, set the variables with `$env:` instead of `export`:
-
-```powershell
-$env:LLM_PROVIDER="anthropic"; $env:ANTHROPIC_API_KEY="..."; $env:LLM_MODEL="<model>"
-```
-
-**With a Claude subscription instead of an API key.** A Pro or Max subscription does not include API access, but
-Claude Code runs on it, and `LLM_PROVIDER=claude_cli` sends each prompt through Claude Code's print mode
-(`claude -p`). Install Claude Code (the VS Code extension is enough; its copy of the program is found
-automatically, otherwise set `CLAUDE_BIN`), sign in once with `claude auth login`, then:
-
-```powershell
-$env:LLM_PROVIDER="claude_cli"; $env:LLM_MODEL="claude-sonnet-5-5"      # a full model id, not an alias
-python -m cbuae_conformity.step3 coverage
-python -m cbuae_conformity.step3 translate
-```
-
-The whole of Step 3 is 41 coverage calls and 12 translation calls. If a usage limit interrupts a run, run the same
-command again later: answered calls are read from the log and only the missing ones are sent. Three differences
-from the API must be reported with results obtained this way: the temperature cannot be set to 0 (the model's
-default is used, so a fresh run can answer differently; the log is what makes a result repeatable), Claude Code adds
-about a thousand tokens of its own context to every request, and the model may reason before answering. The log
-records the provider and the model id the service answered with. An `ANTHROPIC_API_KEY` in the environment is
-ignored by this provider.
-
-Every call is saved in `data/llm_runs/`; `LLM_PROVIDER=replay` re-scores from that log without calling a model.
-Keep that folder with the thesis material: it is the record of what the model was asked and what it answered.
-
-Results on the sample, no LLM involved:
-
-| Checker | Result |
-|---|---|
-| Reference rules, 11 clear-cut criteria, all 26 weeks | Agree with the answer key on every one of the 19,241 cases (0 false positives, 0 misses) |
-| Reference rule for NW-05 | Precision 1.00, recall 0.50: finds cleartext on cleartext ports, misses the 6 asset-weeks whose only cleartext traffic runs on an encrypted service's port. That gap is the job of the traffic classifier in Step 5 |
-| Keyword baseline, coverage, 21 test versions | F1 0.43, kappa 0.39; correct on 0 of 9 hollow topics, 7 of 18 relocated, 10 of 16 removed |
-
-## Step 4: access conformity (RQ2)
-
-Seven access criteria are clear-cut and are checked by rules. Least privilege (AC-06) needs judgement, because an
-entitlement can be properly approved and still not be justified by the holder's role. The rule part sets aside
-entitlements inside the role baseline; a heterogeneous GraphSAGE model scores the rest. The graph links identities to
-roles, business functions, entitlements, assets and recent use. The model is trained by self-supervised link
-prediction on the training weeks with no AC-06 labels; labels are used only to choose a threshold on the validation
-weeks, and the test weeks are scored once. Two simple baselines score the same entitlements: how many peers in the
-same role hold it, and how many peers in the same business function hold it.
-
-Results on the sample test weeks (537 scored entitlement-weeks, 84 planted as unjustified):
-
-| Method | Precision | Recall | F1 | Edge PR-AUC |
+| 21 test versions, 336 topics | Precision | Recall | F1 (95% interval) | Kappa |
 |---|---|---|---|---|
-| Business-function peer frequency | 0.97 | 0.79 | 0.87 | 0.92 |
-| Role peer frequency | 0.54 | 0.88 | 0.67 | 0.50 |
-| Heterogeneous GNN, 5 seeds (mean ± sd) | 0.42 ± 0.10 | 0.74 ± 0.12 | 0.52 ± 0.06 | 0.42 ± 0.08 |
+| LLM | 1.00 | 0.64 | 0.78 (0.65 to 0.88) | 0.77 |
+| Keyword baseline (TF-IDF) | 0.48 | 0.40 | 0.43 (0.21 to 0.61) | 0.39 |
 
-The GNN is worse than both baselines and unstable: F1 ranges from 0.43 to 0.59 across seeds. McNemar's exact test
-favours the function-peer baseline for all five seeds (p < 0.001) and the role-peer baseline for four of five (the
-fifth is a tie). The other seven access criteria score precision and recall 1.00 on the test weeks.
+The difference is significant (McNemar p = 0.0005; per policy version p = 0.003). The LLM never called a topic missing that was
+there. Its nine misses concern five topics that other clauses touch: it accepts a related obligation as if it covered the topic.
 
-**The GNN row depends on where it was run.** The figures above are the ones in `data/step4/`, produced on Windows 11
-with PyTorch 2.15.0 (CPU), NumPy 2.5.4 and pandas 3.1.1. The same code, seeds and sample on the Linux build machine
-gave precision 0.43 ± 0.16, recall 0.84 ± 0.13, F1 0.54 ± 0.11 and PR-AUC 0.45 ± 0.03, with F1 from 0.36 to 0.66 and
-one seed whose threshold flagged everything. Both baselines were identical in the two runs to every printed digit,
-so the evidence and the scoring agree; only the trained model differs. No unseeded step was found in the code: the
-seed fixes the weights, the hidden edges and the negative samples. What differs between two environments is the last
-digit of the floating-point arithmetic (operating system build of PyTorch, library versions, number of threads), and
-780 optimiser steps on a model this unstable turn that into different results. The conclusion is the same in both
-runs; the individual numbers are not. Since then:
+**Translation.** For each criterion that a rule can decide, the LLM gets the article, the clause, the pass condition and the
+[input contract](rules/INPUT_CONTRACT.md), and writes a rule in Rego, the language of Open Policy Agent. A validator checks
+that it compiles, uses only known fields, and gives the right answers on hand-written cases. A person then approves or
+rejects it. Of 12 rules, 11 passed the validator. Nine of these decide every case like the hand-written rule. Two do not:
+AC-02 keeps reporting an account that was disabled late in all later weeks (precision 0.20), and NW-04 overlooks traffic
+within one zone (recall 0.94). The seeded cases did not cover either, so passing the validator is not enough for approval.
 
-- training runs on one thread with PyTorch's deterministic algorithms, and a test (`test_gnn_same_seed_same_scores`)
-  checks that one seed gives identical scores when training is repeated;
-- `data/step4/summary.json` records the environment, the F1 of each seed and a fingerprint of the graphs the model
-  was given, so two runs can be told apart as "different input" or "different environment";
-- the table above predates the one-thread setting and will move again on the next run. Copy the GNN row from
-  `ac06_test_metrics_summary.csv` after each run, and quote it with the environment.
+### Step 4: who may access what (RQ2)
 
-Identical numbers on another machine are not promised. `requirements.txt` gives minimum versions, so a new install
-can pick up newer libraries; pin the versions listed in `summary.json` before the runs that go into the thesis.
+Whether an approved entitlement is justified by the holder's role is a matter of judgement. A heterogeneous GraphSAGE network
+scores each such entitlement from the graph of people, roles, functions, projects, entitlements and use. It learns without
+labels, by predicting hidden entitlements. Labels are used only to choose one threshold on the validation weeks.
 
-Two things follow. First, the sample cannot answer RQ2: in it, "justified" is defined by the generator as "belongs to
-the same business function", which is exactly what the function-peer baseline measures, so that baseline is close to
-an upper bound by construction. Second, the instability is a real weakness of the model as built and should be dealt
-with before the real-data run (candidates: more negatives per positive, threshold chosen on ranking rather than F1,
-early stopping on validation link-prediction loss). For real access decisions, `amazon_eval.py` applies the same
-method to the Amazon Employee Access data, where people approved or denied each request:
+![F1 on the composed institution and PR-AUC on real access decisions, by method](outputs/figures/least_privilege.png)
 
-```bash
-python -m cbuae_conformity.amazon_eval data/raw/amazon/train.csv    # Kaggle "Amazon.com - Employee Access Challenge"
-```
+| Composed institution, test weeks | Precision | Recall | F1 (95% interval) |
+|---|---|---|---|
+| Learned from peer shares, no graph | 0.98 | 0.94 | 0.96 (0.92 to 0.98) |
+| **GNN, mean of five runs (engine)** | 0.88 | 0.97 | 0.92 (0.88 to 0.96) |
+| Any peer group holds it | 0.88 | 0.97 | 0.92 (0.88 to 0.96) |
+| GNN without the peer shares | 0.86 | 0.82 | 0.84 (0.78 to 0.90) |
+| Same role holds it | 0.78 | 0.77 | 0.77 (0.69 to 0.84) |
+| Same function holds it | 0.83 | 0.67 | 0.74 (0.66 to 0.82) |
 
-## Review of 10 November 2026
+The GNN is far better than looking at one peer group and equal to looking at all of them. The version without a graph is better
+than the GNN (p < 0.0001; with one vote per person p = 0.001). On the validation weeks, where such choices are made, the two were
+level (F1 0.97 each), so the engine keeps the GNN as planned; switching to the winner afterwards would mean choosing on the test
+data. The instability reported in November is gone: F1 of single runs is 0.91 ± 0.01 (it was 0.52 ± 0.06).
 
-All four steps were re-read and re-run from clean. The findings below were fixed, and most fixes have a regression test.
+**Real decisions.** The Amazon Employee Access data holds 32,769 requests that managers approved or denied. Without knowing
+past denials, as in the engine, the GNN ranks denied requests best (PR-AUC 0.103; best single peer group 0.090; chance 0.058),
+but no method is good enough to use. With past denials, a standard tree model is far better than the GNN (0.495 against
+0.204). An institution that keeps its rejected requests should train on them.
 
-**Step 1.** Definition 1.16 of the regulation was truncated and is now complete. The pass conditions of NW-01 to
-NW-03 said "at the end of the period" while the code assessed every rule in force at any time in the period; the
-catalogue now says what the code does. NW-05 now states that cleartext on an encrypted service's port is in scope.
+### Step 5: is the traffic encrypted?
 
-**Step 2, answer-key leakage.** The evidence gave planted records away in several ways: a log name containing
-"planted", identifier prefixes and number ranges used only for planted records, account and host names in a different
-format, synthetic byte and packet counts on planted flows, and fixed time gaps. All records now get content-hash
-identifiers in one format, planted logons are written in the server log's own naming, and planted flows copy the
-statistics, source port and sub-minute timing of a real flow. Two timing shortcuts were also removed: ordinary
-approved grants used to happen only in the first 60 days and the firewall rule base never changed, so "changed
-recently" identified planted records. Ordinary grants and routine rule re-issues now occur throughout the window.
+A port rule sees Telnet on port 23, but not HTTP on port 443. Flows on the ports of encrypted services therefore go to a
+classifier (XGBoost) that sees only packet counts, sizes and timing, no content and no ports.
 
-**Step 2, correctness.** 434 entitlement events contained the JSON value `NaN` where an approval id was empty (a
-pandas 3 behaviour); output is now strict JSON and the write fails on any missing value. The pipeline depended on a
-file written by the Step 1 script and now writes it itself. The pool of administrators for AC-07 could run out, so
-fewer than 12 nonconformities were planted on some samples; AC-07 is now planted first.
+| NW-05, composed institution, test weeks | Precision | Recall | F1 | Disguised cases found (of 5) |
+|---|---|---|---|---|
+| Rule alone | 1.00 | 0.50 | 0.67 | 0 |
+| Rule + logistic regression | 0.64 | 0.90 | 0.75 | 4 |
+| **Rule + XGBoost** (mean of five runs) | 0.72 | 0.98 | 0.82 | 4.8 |
 
-**Step 3.** Rule inputs contained hindsight: future terminations and approvals not yet requested were visible in
-earlier weeks. Each week's input is now a point-in-time view, with undecided approvals marked `pending`. A malformed
-model answer used to crash a whole coverage run; it is now recorded as `no_answer` and scored as wrong. The validator
-checked which entities a rule flagged but not which it claimed to have assessed; it now checks both, and two seeded
-cases cover pending approvals. The reviewer endpoint accepts only catalogue ids and the two known decisions. A missing
-source asset on a logon broke rule-input writing on the public-dataset path and is now written as `null`.
+The engine uses the first of the five runs (F1 0.80). These weeks hold only ten nonconforming cases, so the differences between
+the classifiers are uncertain. The larger test is on 18,011 labelled flows from later days of the same two networks: there the
+classifier separates cleartext from encrypted traffic almost perfectly (ROC-AUC 0.998). At the strict threshold of the engine it
+flags 57% to 96% of the cleartext flows, depending on the application, and at most 3% of the encrypted ones.
 
-**Step 4.** Part of the model's vocabulary lived in module-level variables and is now in the vocabulary object.
-McNemar's test was run on the first seed only and is now reported for every seed. Scoring silently ignored answer-key
-cases a method did not assess; they now count as misses and are reported.
+**In a network it was not trained on, it fails.** It needs labelled flows of that network:
 
-**General.** Added `requirements.txt`, `reproduce.py`, 10 Python tests and 2 Rego tests (now 31 and 30). The earlier README said the
-answer key and the reference rules were "two independent implementations"; they were written by the same author from
-the same specification and share one date helper, so their agreement shows consistency, not independent confirmation.
+![ROC-AUC on another network, by number of labelled flows added](outputs/figures/new_network.png)
 
-**Later on 10 November 2026.** The project was rebuilt on a second machine (Windows) and the GNN figures came out
-different from the ones first written here, with everything else identical. Step 4 above now reports the figures on
-file, explains the difference, and the code fixes the thread count, records the environment and tests that a seed
-repeats. A provider that runs Step 3 on a Claude subscription was added (`LLM_PROVIDER=claude_cli`), and the
-preparation the real datasets need is now listed under Step 2. Python tests: 32.
+### Step 6: one determination, or none
 
-## What this work cannot yet claim
+The engine gives one determination per criterion, entity and week. There is no overall compliance score, because an average
+would hide a requirement that fails. The confidence of a finding rises when an independent source shows the same thing:
 
-1. **No model performance is established.** The sample is synthetic and exists to test the pipeline. Steps 3 and 4
-   must be reported on real runs: an LLM with a named model and version for Step 3, real public data for Step 4.
-2. **The real datasets have not been processed.** Their hosts were not reachable from the build environment, and
-   the raw files need the preparation listed under Step 2 (size, roles, time window) before they will load. The
-   public-dataset path was exercised on a copy of the sample relabelled to look like unlinked downloads (no
-   crosswalk, no state, different addresses and timestamps): it ran, and the reference rules matched its answer key
-   on every clear-cut case. Expect format surprises on the real files.
-3. **The composed institution is an assumption.** CERT, LANL and NetFlow share no identifiers, so they are joined by
-   documented heuristics, saved to `raw/crosswalk/`. On the relabelled copy this produced 144 nonconforming cases
-   that were not planted (107 unused entitlements, 37 traffic cases). Report such cases separately.
-4. **For clear-cut criteria the answer key is definitional.** A rule that sees the same evidence agrees with it by
-   design. The research value lies in the judgement-based criteria (AC-06, disguised cleartext in NW-05), in the LLM
-   tasks, and in time-to-identify against periodic audit (RQ4, Step 7).
-5. **`insufficient_evidence` is defined but never produced.** Every checker returns conforming or nonconforming;
-   deciding when evidence is too thin belongs to Step 6.
-6. **The policy answer key has one annotator.** Hollow and relocated topics were written for this study; a second
-   annotator should label the 41 versions and agreement should be reported before RQ1 results are used.
-7. **Planted flows reuse a real flow's statistics**, so each has an exact twin in the data. On real data small flows
-   repeat naturally, but a duplicate large flow is a faint tell; a traffic model in Step 5 should not use exact
-   duplicate detection as a feature.
-8. **Smaller assumptions.** Termination dates have month granularity (CERT LDAP). Usage is known per asset, not per
-   entitlement, so AC-05 cannot separate two entitlements on one asset. Routine directory logons from outside the
-   MANAGEMENT zone do not count as use of the directory. The working week is Monday to Friday. nDPI protocol ids
-   were checked against `vendor/ndpi_protocol_ids.h` and should be confirmed for each dataset's nDPI version.
+| Confidence, test weeks | Findings (case-weeks) | Correct | Basis |
+|---|---|---|---|
+| low | 177 | 69.5% | a model alone |
+| medium | 1,712 | 98.9% | a rule on one source, or a model and a second sign |
+| high | 726 | 100% | two independent sources |
+
+A verdict such as "not used for 90 days" is only worth something if the log is complete. The engine compares the volume of
+each log with earlier weeks and with an independent log, and answers *insufficient evidence* if too much is missing. In a
+test with six planted outages:
+
+| 33,826 cases that depend on a log | Right determination | "Conforming" without evidence | Case dropped without notice |
+|---|---|---|---|
+| Engine that trusts its logs | 87.3% | 1,836 | 1,827 |
+| Engine that checks its logs | more than 99.9% | 0 | 14 |
+
+It raised no false alarm on complete logs.
+
+### Step 7: against rules only and against audits
+
+The first table of this README comes from this step. The gain in accuracy is confined to two criteria; for the other 11, the
+engine and the rules agree with the answer key on every case.
+
+| F1, test weeks | Engine | Rules only | Quarterly audit | Audit of the whole quarter |
+|---|---|---|---|---|
+| AC-06, least privilege | 0.93 | 0.00 | 0.00 | 0.00 |
+| NW-05, encryption | 0.80 | 0.67 | 0.00 | 0.22 |
+| Mean over 13 criteria | 0.98 | 0.90 | 0.48 | 0.51 |
+
+Rules alone score 0 for AC-06 because an approved entitlement breaks no rule. The strict alternative, reporting every
+entitlement outside the role baseline, reaches F1 0.34.
+
+| 463 nonconformities, 26 weeks | Reported at all | Median days | Within 7 days | Within 90 days | Violation days unnoticed |
+|---|---|---|---|---|---|
+| Engine | 463 | 6.0 | 100% | 100% | 2,506 of 26,614 |
+| Rules only | 438 | 5.7 | 95% | 95% | 3,150 |
+| Quarterly audit | 280 | 54.4 | 5% | 55% | 16,856 |
+| Audit of the whole quarter | 438 | 52.4 | 5% | 87% | 16,856 |
+
+### Step 8: findings an auditor can check
+
+Each finding states the article, the policy clause, the rule or model with its version, every record it rests on, the
+determination, the confidence and the reason for it. An example from the synthetic sample, with the summary the LLM wrote:
+
+> **AC-07/U:SHV5792/2026-01-26**, nonconforming, confidence medium. U:SHV5792 (DBAdmin, IT) is nonconforming on privileged access:
+> CORE-ADMIN, granted 2026-01-26, was approved by the asset owner and CISO only on 2026-01-27; CUSTDB-ADMIN, granted 2026-04-03,
+> has no approval on record. This breaks CBUAE Art. 8.6.3 and Art. 7.4.5, and POL-AC-03. [...]
+>
+> | Record | Source | Date | What it shows |
+> |---|---|---|---|
+> | `IAM-061B0D1A` | IAM entitlement log (OCSF 3005) | 2026-01-26 | CORE-ADMIN granted to U:SHV5792 |
+> | `APR-094BF66F` | approval register | 2026-01-27 | approved by asset_owner, ciso |
+> | `IAM-78C768CA` | IAM entitlement log (OCSF 3005) | 2026-04-03 | CUSTDB-ADMIN granted to U:SHV5792 |
+> | `none` | approval register | | no approval on record |
+
+[The report](outputs/step8/findings_report.md) shows one finding of every criterion in full, and
+[the OSCAL file](outputs/step8/oscal/assessment_results.json) holds all open findings, valid against NIST's schema.
+
+- **Explanations are tested, not assumed.** If the traffic features that TreeSHAP names are replaced by those of an encrypted
+  flow, the score must collapse. It does: after three features only 42% of the flows still look like cleartext, against 87% for
+  three random ones.
+
+  ![Score of the classifier after removing the most important features](outputs/figures/explanations.png)
+
+  For the graph model, deleting the one connection the explanation names first changes the score by 0.36, a random one
+  by 0.00. GNNExplainer, which the plan named, did worse than the plain gradient (0.04), so the findings use the gradient.
+  Deleting every connection changes the score by 0.71, replacing the peer shares by 1.68: the model leans more on the shares than
+  on the graph, which fits the result of [Step 4](#step-4-who-may-access-what-rq2).
+- **Summaries cannot add facts.** An LLM may phrase the summary of a finding, but a program compares every name, number, date
+  and word with the record and falls back to a fixed template otherwise. Of nine kinds of falsified summaries it caught more than
+  99% each, except a changed date (94%: the new date may be another one in the record). For the sample the LLM wrote 26 summaries.
+  25 passed; one was replaced by the template for a harmless word.
+- **Determinations can be recomputed.** Rules, models, tables, texts and evidence are recorded with their fingerprints.
+  `governance verify` recomputed all 132,852 determinations of the composed institution, and 25,268 of the sample, without a
+  difference.
+- **Changes reach the rules.** `governance impact` lists the rules that rest on a changed article, clause or table. They count as
+  unapproved until a person has reviewed them.
+- **Drift is watched.** No alarm in the test weeks. Traffic from the other network, where the classifier fails, raises the alarm
+  on all four quantities it watches.
+
+## What differs from the plan
+
+| Methodology chapter | What was done | Why |
+|---|---|---|
+| LANL authentication data | Server logons are simulated | The owner of LANL asks for a request form, which has not been submitted. The loader for the LANL format has only been tested on files written in that format |
+| Corrected CIC-IDS2017 and ISCX VPN-nonVPN | CSE-CIC-IDS2018 and UNSW-NB15 as NetFlow v3 | One format that names the application of every flow, recorded in two networks, so that the step to a new network can be tested |
+| Amazon Access Samples (grants and removals) | Amazon Employee Access (approved and denied requests) | The test needs requests that a person turned down |
+| Approvals are part of the access graph | Rules check approvals (AC-04, AC-07). The graph has project teams instead | A missing approval is a clear-cut case. Without the teams, access for a project cannot be judged |
+| GNNExplainer explains the graph model | The gradient of the score does | GNNExplainer named connections that matter less, see [Step 8](#step-8-findings-an-auditor-can-check) |
+| Two annotators and an auditor | Their workbooks are ready | The people are still to be found, see [Status](#status) |
+
+## Errors found and fixed on the way
+
+Each of these had changed a result. They are listed because they are easy to make in this kind of study.
+
+| Error | Effect |
+|---|---|
+| Policy versions gave the answer away through clause ids and cue words | LLM F1 of 0.81 became 0.78 after new calls on cleaned versions |
+| The answer key called access that conflicts with the role "justified" if it had been planted for another criterion | Methods for AC-06 were marked wrong for correct findings |
+| The GNN saw that a person uses the entitlement it had to judge, and only holders can use one | It recognised that access exists, not that it is justified. PR-AUC on validation weeks rose from 0.59 to 0.77 once this was hidden |
+| The NW-01 rule and key did not treat a rule for ANY service as permitting prohibited ones | Missed nonconformities |
+| Leaving dates were read off monthly staff lists with an error of up to a month | Wrong deadlines for AC-02 |
+| Every planted flow had an identical twin in the data | A classifier could have used it; planted flows now come from a reserve that is used once |
+| A finding cited a later, duplicate grant as evidence | Noticed because an LLM summary contradicted the dates |
+| XGBoost grows other trees when it gets another number of processor threads | Two rebuilds from the same data differed by up to 0.07 in the F1 of single NW-05 models. It now trains on one thread, and the test suite compares the trees |
+| Planted records could be told by their ids, formats and timing (November review) | Fixed before any model result was used |
+
+## Limits
+
+1. **Controlled data.** See [Read these numbers with care](#read-these-numbers-with-care). Violations in a real institution
+   will be messier than planted ones, and nobody labelled the data from outside the project.
+2. **Who wrote what.** Rules, answer key, policy and policy versions have the same author. Agreement between them shows
+   consistency, not independent confirmation.
+3. **Small numbers where it matters.** The test weeks contain five asset-weeks with disguised cleartext and 30 new
+   nonconformities that need a model. Differences there are uncertain, and the intervals are wide.
+4. **Repeated cases.** An entity is assessed every week and its weeks are not independent. Intervals and the second McNemar
+   value therefore count entities.
+5. **The classifier belongs to its network.** It must be trained on local flows. It cannot judge SMB, since NetFlow does not show
+   whether SMB 3 encryption is on.
+6. **One LLM, one policy.** RQ1 was answered with one model on versions of one fictional policy.
+7. **The fact check was tested by its author.** The kinds of falsified summaries were designed together with the check.
+8. **GNNs depend on the environment.** The same seed gives the same result on one machine; other library versions round
+   differently. `summary.json` of each run records the environment.
+
+## Data and licences
+
+| Dataset | Used for | Terms |
+|---|---|---|
+| [CERT Insider Threat r6.2](https://doi.org/10.1184/R1/12841247.v1) | people, roles, teams, leavers, workstation logons | ExactData licence: no copy or portion may be published. This repository contains only aggregate results |
+| [NF-UNSW-NB15-v3, NF-CSE-CIC-IDS2018-v3](https://staff.itee.uq.edu.au/marius/NIDS_datasets/) | statistics and labels of flows | research use with citation |
+| [Amazon Employee Access](https://www.openml.org/d/4135) | real access decisions | public competition data |
+
+Nothing derived from single records of these datasets is in the repository: `data/` is ignored by git, and every example in
+this README and in `outputs/` comes from the synthetic sample. The thesis chapters (`docs/`) and the Open Policy Agent binary
+(`bin/`) are not included either.
 
 ## Layout
 
 ```
-catalogue/           Step 1 sources (regulation text, criteria, sample policy) and build script
-config/              thresholds and the institution model: assets, entitlements, roles, SoD, services, zones
-cbuae_conformity/    Step 2: formats, entities, simulate_state, sample_data, inject, truth, ocsf, pipeline, policy_variants
-                     Step 3: rule_input, rules, seeded_cases, llm_client, policy_reader, review_app, step3
-                     Step 4: access_graph, gnn, step4, amazon_eval
-rules/cbuae/         reference Rego rules; rules/tests/ seeded Rego tests; rules/INPUT_CONTRACT.md
+catalogue/           Step 1: regulation text, criteria, policy, build script
+config/              thresholds and the model of the institution: assets, entitlements, roles, services, zones
+cbuae_conformity/    Step 2  sample_data, prepare_public, compose, simulate_state, formats, entities, inject, truth, ocsf, pipeline
+                     Step 3  rule_input, rules, seeded_cases, llm_client, policy_variants, policy_reader, review_app, step3
+                     Step 4  access_graph, gnn, step4, amazon_eval        Step 5  flow_model, step5
+                     Step 6  evidence, engine, step6                      Step 7  metrics, step7
+                     Step 8  record, explain, summary, oscal, report, governance, validation, step8
+rules/               reference rules in Rego, their tests, the input contract, and the basis each rule was approved on
 tests/               pytest suite
-outputs/step1/       generated Step 1 deliverables
-data/raw_sample/     generated sample in the public datasets' file formats
-data/processed/      generated evidence, answer keys, rule inputs, reference rule determinations
-data/step3, step4/   generated experiment results
-vendor/              compiled OCSF 1.6.0 schema, OSCAL 1.1.3 catalog schema, nDPI protocol ids
-reproduce.py, requirements.txt
+outputs/             step1/ catalogue and policy, step8/ report and OSCAL findings of the sample, figures/
+vendor/              OCSF 1.6.0 and OSCAL 1.1.3 schemas, nDPI protocol ids
+reproduce.py         rebuilds everything
 ```
 
-`data/` is generated and not committed. Also not in the repository: the thesis chapters (`docs/`), the Open Policy
-Agent binary (download it for your OS, see above) and the OCSF schema repository, which is needed only to recompile
-`vendor/ocsf_1.6.0_compiled.json`.
+## Branches
+
+`dev` holds the current work. `staging` is for versions that were run end to end, `main` for reviewed, thesis-ready versions;
+both are still empty.

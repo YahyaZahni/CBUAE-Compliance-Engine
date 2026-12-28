@@ -1,0 +1,163 @@
+{
+  "AC-01": {
+    "basis": {
+      "CBUAE Art. 7.4.2": "010a71f8afc4e939",
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-AC-02": "11359a687119b86e",
+      "pass condition": "eea252338e2c38f0",
+      "sod_matrix.csv": "6e0fbd336640b88d"
+    },
+    "rule": "4a91aefda72e787d",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-02": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "CBUAE Art. 7.4.5": "80f568488f703f4a",
+      "POL-IM-02": "983d0250b79cdeb1",
+      "pass condition": "51274827b3f4323d",
+      "leaver_grace_days": "6b86b273ff34fce1"
+    },
+    "rule": "321f7742fb25676a",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-03": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-IM-03": "b0d29eb1d9d279b5",
+      "POL-IM-01": "3ad016eb0e8c1394",
+      "pass condition": "074bb35d2ed619d3"
+    },
+    "rule": "ba88c6c7e66d6d46",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-04": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "CBUAE Art. 7.4.5": "80f568488f703f4a",
+      "POL-AC-01": "dc65779f9e2b403c",
+      "pass condition": "48637549269fda30",
+      "role_entitlements.csv": "1a76e3ad79534d19"
+    },
+    "rule": "ce980932ce648747",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-05": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "CBUAE Art. 7.4.5": "80f568488f703f4a",
+      "POL-AC-04": "c38a8bd95c51264b",
+      "pass condition": "feab7458670365e3",
+      "review_window_days": "69f59c273b6e669a",
+      "entitlements.csv": "8e843cda323a1540",
+      "directory_assets": "52062607c2cf0c49"
+    },
+    "rule": "2fcc94bbe11ca5c1",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-06": {
+    "basis": {
+      "CBUAE Art. 7.4.5": "80f568488f703f4a",
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-AC-01": "dc65779f9e2b403c",
+      "POL-AC-04": "c38a8bd95c51264b",
+      "pass condition": "4581afca8dfdf20f",
+      "role_entitlements.csv": "1a76e3ad79534d19",
+      "entitlements.csv": "8e843cda323a1540",
+      "sod_matrix.csv": "6e0fbd336640b88d",
+      "review_window_days": "69f59c273b6e669a"
+    },
+    "rule": null,
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-07": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "CBUAE Art. 7.4.5": "80f568488f703f4a",
+      "POL-AC-03": "93e1961d4687c2d8",
+      "pass condition": "9e07a7cdb9544934",
+      "entitlements.csv": "8e843cda323a1540",
+      "assets.csv": "a00187a296f6e00a"
+    },
+    "rule": "b7b181c3ec597386",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "AC-08": {
+    "basis": {
+      "CBUAE Art. 7.4.5": "80f568488f703f4a",
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-CIA-03": "ebf2f8f69febe941",
+      "pass condition": "d8f99237d693f0a2",
+      "entitlements.csv": "8e843cda323a1540",
+      "assets.csv": "a00187a296f6e00a",
+      "directory_assets": "52062607c2cf0c49"
+    },
+    "rule": "f89634d02953675f",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "NW-01": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-NS-03": "02aa354498f496ec",
+      "pass condition": "1972795eb5aa733c",
+      "services.csv": "069d90153b14b00f"
+    },
+    "rule": "e0f1dd6119d98900",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "NW-02": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-NS-02": "da2be92396cd3835",
+      "pass condition": "6050fde64bb8b402"
+    },
+    "rule": "e0f1dd6119d98900",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "NW-03": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-NS-01": "f4a3ff937ae9dcbc",
+      "pass condition": "04ba1e755d417def",
+      "zone_matrix.csv": "da7c80eeb2bd3acd"
+    },
+    "rule": "e0f1dd6119d98900",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "NW-04": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "POL-NS-01": "f4a3ff937ae9dcbc",
+      "pass condition": "bc19ddca96a382df",
+      "zone_matrix.csv": "da7c80eeb2bd3acd",
+      "services.csv": "069d90153b14b00f"
+    },
+    "rule": "e0f1dd6119d98900",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  },
+  "NW-05": {
+    "basis": {
+      "CBUAE Art. 8.6.3": "4be31f6e4d1f9f25",
+      "CBUAE Art. 8.3": "b32924247da70883",
+      "POL-CIA-02": "bd8356884b335de8",
+      "pass condition": "721fe282c538e891",
+      "services.csv": "069d90153b14b00f",
+      "assets.csv": "a00187a296f6e00a"
+    },
+    "rule": "e0f1dd6119d98900",
+    "by": "the author (reference rules; no auditor has approved them yet)",
+    "date": "2026-12-28"
+  }
+}

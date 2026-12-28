@@ -7,6 +7,7 @@ All times are epoch milliseconds so Rego can compare them directly.
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from . import ocsf
@@ -37,40 +38,60 @@ def policy_params(cfg: Config):
     }
 
 
-class EvidenceView:
-    """Loads the evidence once and slices it per period."""
+def lost_in(log, times_ms, zones, outages, start):
+    """Which events of a log (`server` = server logons, `flow` = NetFlow) fall into a planted collection failure. zones: the
+    zone of each event's destination. outages: settings.outages; `start`: first day of the window."""
+    out = np.zeros(len(times_ms), bool)
+    for o in outages:
+        if o["log"] == log:
+            t0 = ms(start + pd.Timedelta(weeks=o["week"]))
+            out |= ((times_ms >= t0) & (times_ms < t0 + o["days"] * 86_400_000) & ((zones == o["zone"]) | (o["zone"] == "ALL"))).to_numpy()
+    return out
 
-    def __init__(self, ev_dir: Path, cfg: Config):
+
+class EvidenceView:
+    """Loads the evidence once and slices it per period. `outages`: planted collection failures whose events are left out,
+    as if they had never been collected (Step 6)."""
+
+    def __init__(self, ev_dir: Path, cfg: Config, outages=()):
         self.cfg = cfg
         st = ev_dir / "state"
         self.P = pd.read_csv(ev_dir / "periods.csv", parse_dates=["start", "end"])
         self.hr = pd.read_csv(st / "hr_people.csv", parse_dates=["start", "termination"])
+        self.projects = pd.read_csv(st / "hr_projects.csv", parse_dates=["start", "end"])
         self.reg = pd.read_csv(st / "identity_registry.csv", keep_default_na=False)
         self.apr = pd.read_csv(st / "approvals.csv", parse_dates=["requested_at", "approved_at"], keep_default_na=False)
         self.fw = pd.read_csv(st / "firewall_changes.csv", parse_dates=["valid_from", "valid_to"])
         oc = ev_dir / "ocsf"
-        auth = [{"t": e["time"], "identity": e["user"]["uid"], "dst": e["dst_endpoint"].get("uid"),
+        auth = [{"uid": e["metadata"]["uid"], "t": e["time"], "identity": e["user"]["uid"], "dst": e["dst_endpoint"].get("uid"),
                  "src": e["src_endpoint"].get("uid"), "ok": e["status_id"] == 1, "type": e["logon_type_id"]}
                 for e in ocsf.read_jsonl_gz(oc / "3002_authentication.jsonl.gz")]
         self.auth = pd.DataFrame(auth)
-        acc = [{"t": e["time"], "identity": e["user"]["uid"], "activity": e["activity_id"],
+        acc = [{"uid": e["metadata"]["uid"], "t": e["time"], "identity": e["user"]["uid"], "activity": e["activity_id"],
                 "owner": e.get("unmapped", {}).get("owner")} for e in ocsf.read_jsonl_gz(oc / "3001_account_change.jsonl.gz")]
         self.acc = pd.DataFrame(acc)
-        ua = [{"t": e["time"], "identity": e["user"]["uid"], "ent": e["privileges"][0], "grant": e["activity_id"] == 1,
+        ua = [{"uid": e["metadata"]["uid"], "t": e["time"], "identity": e["user"]["uid"], "ent": e["privileges"][0], "grant": e["activity_id"] == 1,
                "approval_id": (e.get("unmapped") or {}).get("approval_id", "")}
               for e in ocsf.read_jsonl_gz(oc / "3005_user_access.jsonl.gz")]
         self.ua = pd.DataFrame(ua).sort_values("t", kind="stable")
         fp = oc / "4001_network_activity.jsonl.gz"
-        self.flows = pd.DataFrame([{"t": e["time"], "src_zone": e["src_endpoint"].get("zone"), "dst": e["dst_endpoint"].get("uid"),
+        self.flows = pd.DataFrame([{"uid": e["metadata"]["uid"], "t": e["time"], "src": e["src_endpoint"].get("uid"),
+                                    "src_zone": e["src_endpoint"].get("zone"), "dst": e["dst_endpoint"].get("uid"),
                                     "dst_zone": e["dst_endpoint"].get("zone"), "port": e["dst_endpoint"]["port"],
                                     "proto": e["connection_info"]["protocol_num"]} for e in ocsf.read_jsonl_gz(fp)]) \
             if fp.exists() else None
+        self.data_start = self.P.start.min()
+        if outages:
+            zone = self.auth.dst.map(cfg.asset_zone)
+            gone = lost_in("server", self.auth.t, zone, outages, self.data_start) & (self.auth.type == 3)
+            self.auth = self.auth[~gone].reset_index(drop=True)
+            if self.flows is not None:
+                self.flows = self.flows[~lost_in("flow", self.flows.t, self.flows.dst_zone, outages, self.data_start)].reset_index(drop=True)
         mgmt = set(cfg.assets.loc[cfg.assets.zone == "MANAGEMENT", "asset_id"])
         directory = set(cfg.settings.get("directory_assets", []))
         # server use = network logons, excluding routine directory logons from outside the MANAGEMENT zone
         a = self.auth
         self.use = a[(a.type == 3) & a.ok & ~(a.dst.isin(directory) & ~a.src.isin(mgmt))]
-        self.data_start = self.P.start.min()
 
     def intervals(self, upto_ms):
         rows, open_ = [], {}
@@ -100,17 +121,20 @@ class EvidenceView:
         created = acc[acc.activity == 1].groupby("identity").t.min()
         disabled = acc[acc.activity == 5].groupby("identity").t.max()
         owners = acc[acc.activity == 99].groupby("identity").owner.last()
-        hr = self.hr.set_index("identity")
+        hr = {r.identity: r for r in self.hr.itertuples()}
+        pj = self.projects[(self.projects.start <= p.end) & (self.projects.end.isna() | (self.projects.end + pd.Timedelta(days=1) > p.end))]
+        project = dict(zip(pj.identity, pj.project))
         identities = []
         for r in self.reg.itertuples():
             if r.identity not in created.index:
                 continue
-            h = hr.loc[r.identity] if r.identity in hr.index else None
+            h = hr.get(r.identity)
             term = h.termination if h is not None else pd.NaT
             if pd.notna(term) and term > p.end:
                 term = pd.NaT  # future termination: not known at assessment time
             identities.append({
                 "identity": r.identity, "kind": r.kind, "role": (h.role if h is not None else ""),
+                "function": cfg.role_function.get(h.role, "") if h is not None else "", "project": project.get(r.identity, ""),
                 "created_at": int(created[r.identity]), "disabled_at": int(disabled[r.identity]) if r.identity in disabled.index else None,
                 "owner": (owners.get(r.identity) or "") if r.kind != "human" else None,
                 "hr_start": ms(h.start) if h is not None else None,

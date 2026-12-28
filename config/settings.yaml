@@ -6,17 +6,34 @@ split:                          # time-based split by fraction of periods (Arp e
   train: 0.50
   validation: 0.20
   test: 0.30
-sample:
-  seed: 42
-  start: "2026-01-05"
-  weeks: 26
-  people: 160
-  service_accounts: 12
-  ai_agents: 4
-injection:
-  seed: 7
-  per_criterion: 12             # planted nonconformities per technical criterion
-  policy_variants: 40            # policy versions with removed, hollow or relocated topics (document-level key)
 # Authentication to these assets is directory (Kerberos/LDAP) authentication, not use of the asset's data, so it is
 # not treated as entitlement use (AC-05) or as access to a Critical Information Asset (AC-08).
 directory_assets: [AD-DC]
+policy_variants: {count: 40, seed: 7}   # policy versions with removed, hollow or relocated topics (document-level key)
+
+# The two institutions the engine is run on. `injection.per_criterion` nonconformities are planted per technical
+# criterion; the firewall rule base is small, so its three criteria can have their own number.
+institutions:
+  sample:                       # fully synthetic and built in: exercises every step, supports no performance claim
+    {seed: 42, start: "2026-01-05", weeks: 26, people: 160, projects: 8, service_accounts: 12, ai_agents: 4,
+     injection: {seed: 7, per_criterion: 12, per_firewall_criterion: 12}}
+  public:                       # composed from CERT r6.2 and UQ NetFlow v3 by prepare_public.py
+    {seed: 42, start: "2010-01-04", weeks: 26, people: 1000, project_people: 300, service_accounts: 60, ai_agents: 20,
+     injection: {seed: 7, per_criterion: 40, per_firewall_criterion: 15}}
+
+# Step 6: when is evidence sufficient for a determination?
+evidence:
+  min_log_coverage: 0.90        # share of the needed time window that the log must cover for a verdict resting on absence
+  min_peers: 5                  # AC-06: fewer colleagues than this in every peer group give no basis for a judgement
+# Planted collection failures for the Step 6 test: events are deleted from a copy of the evidence, the answer key keeps
+# the truth. `log` is server (server logons) or flow (NetFlow); `zone` limits the failure to assets of one zone.
+outages:
+  - {log: server, zone: SERVER, week: 14, days: 14}
+  - {log: flow, zone: DATABASE, week: 15, days: 7}
+  - {log: flow, zone: SERVER, week: 19, days: 7}
+  - {log: server, zone: DATABASE, week: 20, days: 14}
+  - {log: flow, zone: ALL, week: 23, days: 5}
+  - {log: server, zone: ALL, week: 24, days: 5}
+
+# Step 7: periodic-audit baseline
+audit_every_weeks: 13           # quarterly review

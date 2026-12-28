@@ -12,10 +12,14 @@ permit contains r if {
 
 rule_scope contains r.rule_id if some r in permit
 
-# NW-01 no rule permits a prohibited service (POL-NS-03)
+# NW-01 no rule permits a prohibited service (POL-NS-03); a rule for ANY service permits the prohibited ones too
+permits_prohibited(service) if input.params.services[service].prohibited
+
+permits_prohibited("ANY")
+
 nw01 contains {"entity": r.rule_id, "detail": r.service} if {
 	some r in permit
-	input.params.services[r.service].prohibited
+	permits_prohibited(r.service)
 }
 
 # NW-02 no ANY source or ANY service to DATABASE / MANAGEMENT (POL-NS-02)

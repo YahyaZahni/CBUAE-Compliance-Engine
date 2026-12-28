@@ -5,7 +5,9 @@ package, and cached as a compact JSON file. Validation checks the core (non-prof
 attribute names, data types, and enum values, recursively through objects.
 """
 import gzip
+import io
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 from .config import ROOT
@@ -138,8 +140,11 @@ def user_access(uid, time_ms, identity, entitlement, asset_id, grant, log_name, 
 
 
 def network_activity(uid, time_ms, end_ms, src_ip, src_port, dst_ip, dst_port, proto_num, src_asset, dst_asset,
-                     src_zone, dst_zone, bytes_in, bytes_out, pkts_in, pkts_out, tcp_flags, log_name):
+                     src_zone, dst_zone, bytes_in, bytes_out, pkts_in, pkts_out, tcp_flags, log_name, stats=None):
+    """`stats`: NetFlow v3 statistics without an OCSF attribute (packet sizes, inter-arrival times), kept as `unmapped`."""
     e = _base(4001, 4, 6, time_ms, uid, log_name)
+    if stats:
+        e["unmapped"] = {"netflow_v3": stats}
     e.update({"start_time": int(time_ms), "end_time": int(end_ms), "duration": int(end_ms - time_ms),
               "src_endpoint": {"ip": src_ip, "port": int(src_port), "uid": src_asset, "zone": src_zone},
               "dst_endpoint": {"ip": dst_ip, "port": int(dst_port), "uid": dst_asset, "zone": dst_zone},
@@ -151,11 +156,20 @@ def network_activity(uid, time_ms, end_ms, src_ip, src_port, dst_ip, dst_port, p
     return e
 
 
+@contextmanager
+def gz_writer(path):
+    """Compressed text file whose bytes depend on its content alone. gzip.open would store the time of writing and use the
+    line ending of the operating system, so the same evidence would get another fingerprint (governance.py) every time."""
+    with open(path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as z, \
+            io.TextIOWrapper(z, encoding="utf-8", newline="\n") as f:
+        yield f
+
+
 def write_jsonl_gz(events, path: Path, check=True):
     """Write events; validate every event (check=True) and fail loudly on the first invalid one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     n = 0
-    with gzip.open(path, "wt", encoding="utf-8") as f:
+    with gz_writer(path) as f:
         for e in events:
             if check:
                 errs = validate(e)

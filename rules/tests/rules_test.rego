@@ -59,6 +59,7 @@ test_ac08_entitled if count(ac08.violations) == 0 with input as object.union(fx.
 # NW-01..03
 rule(src, dst, svc) := [{"rule_id": "R1", "src_zone": src, "dst_zone": dst, "service": svc, "action": "permit"}]
 test_nw01 if count(nw.nw01) == 1 with input as object.union(fx.base_input, {"firewall_rules": rule("USER", "SERVER", "telnet")})
+test_nw01_any_service if count(nw.nw01) == 1 with input as object.union(fx.base_input, {"firewall_rules": rule("USER", "SERVER", "ANY")})
 test_nw02 if count(nw.nw02) == 1 with input as object.union(fx.base_input, {"firewall_rules": rule("ANY", "DATABASE", "db-tls")})
 test_nw03 if count(nw.nw03) == 1 with input as object.union(fx.base_input, {"firewall_rules": rule("USER", "DATABASE", "db-tls")})
 test_nw_clean if count(nw.nw01 | nw.nw02 | nw.nw03) == 0 with input as object.union(fx.base_input, {"firewall_rules": rule("USER", "SERVER", "https")})

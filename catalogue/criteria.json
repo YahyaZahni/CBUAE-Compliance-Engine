@@ -1,6 +1,6 @@
 {
   "determinations": ["conforming", "nonconforming", "insufficient_evidence"],
-  "determinations_note": "Steps 1-4 produce conforming and nonconforming. An entity with no evidence in a period is simply not assessed; turning that into an explicit insufficient_evidence verdict belongs to Step 6.",
+  "determinations_note": "The rules and models return conforming or nonconforming. The engine (Step 6) replaces that by insufficient_evidence when the verdict would rest on a log that covers less than 90% of the window it needs, on fewer than 90 days of activity (AC-05), or on a peer group that is too small (AC-06).",
   "case_unit": "One criterion, for one entity, in one assessment period (one week). Document-level criteria use one policy version as the entity.",
   "methods": {
     "EXAMINE": "Review a document or configuration (NIST SP 800-53A assessment method).",
@@ -23,8 +23,8 @@
      "pass_condition": "No entitlement held at the end of the period has gone unused for longer than the review window (90 days). Evaluated only once 90 days of activity evidence exist.",
      "evidence": ["Entitlement snapshot", "OCSF 3002 Authentication to the entitlement's asset"], "method": "TEST", "checker": "rule", "entity": "identity", "truth_source": "oracle + injection"},
     {"id": "AC-06", "title": "Access is justified by role (least privilege)", "level": "technical", "cbuae": ["7.4.5", "8.6.3"], "measure": "access controls", "policy_clauses": ["POL-AC-01", "POL-AC-04"],
-     "pass_condition": "Entitlements held are justified by the holder's role and peer group, even when a formal approval exists.",
-     "evidence": ["Identity-role-entitlement-asset graph", "Approval records", "OCSF 3002 Authentication (usage)"], "method": "TEST", "checker": "rule + GNN", "entity": "identity", "truth_source": "injection only (approved but inappropriate grants); approved, appropriate extra grants act as negatives",
+     "pass_condition": "Every entitlement held is justified by the holder's role, business function or current project team and does not conflict with the holder's own duties, even when a formal approval exists.",
+     "evidence": ["Identity-role-entitlement-asset graph", "Approval records", "OCSF 3002 Authentication (usage)"], "method": "TEST", "checker": "rule + GNN", "entity": "identity", "truth_source": "injection (approved but inappropriate grants, access kept after a project, conflicting grants planted for AC-01); approved, appropriate extra grants act as negatives",
      "note": "Judgement-based criterion: the GNN estimates whether an approved entitlement fits the holder's role and peers. A rule cannot decide it."},
     {"id": "AC-07", "title": "Privileged access to Critical Information Assets is pre-approved", "level": "technical", "cbuae": ["8.6.3", "7.4.5"], "measure": "Critical Information Asset protection", "policy_clauses": ["POL-AC-03"],
      "pass_condition": "Every privileged entitlement on a Critical Information Asset has an approval by the asset owner and the CISO recorded before the grant.",

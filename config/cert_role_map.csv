@@ -1,0 +1,20 @@
+pattern,role,note
+^Salesman|FieldService,RelationshipManager,front office
+ProductionLine,Teller,front office; largest operational group
+Clerk|Administrative,PaymentsOfficer,back-office processing
+Supervisor,PaymentsSupervisor,first-line supervision
+Technician,LoanOfficer,case work
+ChiefEngineer|LabManager,CreditManager,senior technical decision makers
+ProjectManager,ChangeManager,change and project coordination
+Manager|Director|President,FinanceManager,management
+Nurse|HumanResource|Instructional|HealthSafety,HRSpecialist,staff services
+Electrical|Accountant|Financial|Econom|Statistic,Accountant,finance
+Mechanical|Materials,SettlementOfficer,treasury back office
+Computer|Software|Web|Test,Developer,software work
+Physic|Scientist|Math,Trader,treasury front office (quantitative)
+^ITAdmin,ITAdmin,unchanged
+Systems,DBAdmin,infrastructure
+Hardware,NetworkEngineer,infrastructure
+Guard,ComplianceOfficer,control function
+Writer|Attorney,Auditor,control function
+Engineer,Developer,remaining engineers

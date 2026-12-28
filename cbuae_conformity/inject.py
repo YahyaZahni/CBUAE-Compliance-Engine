@@ -11,13 +11,18 @@ import numpy as np
 import pandas as pd
 
 from .config import Config, business_deadline
+from .formats import FLOW_STATS
 from .simulate_state import plausible_extras
 from .truth import FAR, account_intervals, grant_intervals
 
 PROHIBITED_FLOWS = [("JUMP-HOST", "CORE-DB", "telnet"), ("JUMP-HOST", "CUST-DB", "ftp"), ("WS", "PAY-APP", "http"),
                     ("WS", "GL-APP", "telnet"), ("JUMP-HOST", "AD-DC", "telnet")]
-DISGUISED = [("WS", "PAY-APP", 7, 443), ("WS", "LOAN-APP", 7, 443), ("JUMP-HOST", "CORE-DB", 77, 22),
-             ("JUMP-HOST", "FW-MGMT", 77, 22), ("WS", "TRADE-APP", 1, 443)]
+# Cleartext applications hidden on the port of an encrypted service: the route and port are allowed by the zone matrix,
+# so no rule can object; only the shape of the traffic gives the application away (Step 5).
+DISGUISED_ROUTES = [("WS", "PAY-APP", 443), ("WS", "LOAN-APP", 443), ("WS", "GL-APP", 443), ("WS", "TRADE-APP", 443),
+                    ("JUMP-HOST", "CORE-DB", 22), ("JUMP-HOST", "CUST-DB", 22), ("GL-APP", "CORE-DB", 1433),
+                    ("REPORT-SRV", "HR-DB", 1433), ("JUMP-HOST", "FW-MGMT", 22), ("WS", "AD-DC", 636)]
+DISGUISED_APPS = ([7, 77, 1, 3, 4], [0.4, 0.2, 0.2, 0.1, 0.1])      # nDPI: HTTP, Telnet, FTP, SMTP, IMAP
 OFF_MATRIX_FLOWS = [("WS", "CORE-DB", "db-tls"), ("WS", "FW-MGMT", "ssh"), ("WEB-PORTAL", "CUST-DB", "db-tls"),
                     ("WS", "HR-DB", "db-tls"), ("WEB-PORTAL", "AD-DC", "ldaps")]
 OFF_MATRIX_RULES = [("USER", "DATABASE", "db-tls"), ("DMZ", "DATABASE", "db-tls"), ("USER", "MANAGEMENT", "ssh"),
@@ -43,12 +48,16 @@ class Injector:
         self.server_source = srv.source.iloc[0] if len(srv) else "lanl"
         self.account_of = srv.groupby("identity").account_name.first().to_dict()
         self.host_of = {**dict(zip(srv.src_asset, srv.src_host)), **dict(zip(srv.dst_asset, srv.dst_host))}
-        self.base_flows = d["flows"].copy() if d["flows"] is not None else None
+        self.base_flows = d["flows"]
+        self.new_flows = []                      # planted flows, appended in one go by inject_all
+        self.donors = d.get("donors")            # labelled flows set aside for planting: each one is used once
+        if self.donors is not None:
+            self.donors = {k: g.sample(frac=1, random_state=seed) for k, g in self.donors.groupby("ndpi_master")}
+        self._state = None
         # within-minute offsets seen in the server log: planted logons copy one, so their timestamps have the same
         # granularity as the log's own (whole minutes in the sample, seconds in LANL)
         self.auth_offsets = ((srv.time - srv.time.dt.floor("min")) // pd.Timedelta(milliseconds=1)).to_numpy() \
             if len(srv) else np.array([0])   # timedelta arithmetic: independent of the column's time unit
-        self.donor_note = {}
 
     # ---------------------------------------------------------------- helpers
     def when(self, lo_week=1, hi_week=None):
@@ -60,14 +69,17 @@ class Injector:
         """How long before a grant its approval is dated: the same 5 hours to 3 days spread as ordinary approvals."""
         return pd.Timedelta(hours=int(self.rng.integers(5, 72)))
 
-    def record(self, criterion, variant, entity, t, description, entitlement="", t_end=None):
+    def record(self, criterion, variant, entity, t, description, entitlement="", t_end=None, unjustified=False):
+        """unjustified: the entitlement has no legitimate reason from time t on (truth of AC-06, see justified())."""
         self.n += 1
         iid = f"INJ-{self.n:04d}"
         self.records.append({"injection_id": iid, "criterion": criterion, "variant": variant, "entity": entity,
-                             "entitlement": entitlement, "time": t, "time_end": t_end, "description": description})
+                             "entitlement": entitlement, "time": t, "time_end": t_end, "unjustified": unjustified,
+                             "description": description})
         return iid
 
     def iam(self, t, event, identity, entitlement="", approval_id="", owner="", tag=""):
+        self._state = None
         self.d["iam_events"] = pd.concat([self.d["iam_events"], pd.DataFrame([{
             "event_id": f"tmp-{len(self.d['iam_events'])}{tag}", "time": t, "event": event, "identity": identity,
             "entitlement": entitlement, "approval_id": approval_id, "owner": owner}])], ignore_index=True)
@@ -90,31 +102,64 @@ class Injector:
             "source": self.server_source, "source_id": f"p{len(self.d['auth'])}"}])], ignore_index=True)
 
     def flow(self, t, src, dst, port, ndpi, proto=6):
-        """A planted flow reuses the statistics (bytes, packets, duration, flags, source port, sub-minute timing) of
-        a real 'donor' flow from the dataset: one with the same application protocol if the data has any, otherwise
-        any flow of the same transport protocol. Only the addresses, destination port and minute are rewritten, so the
-        planted flow carries no synthetic signature."""
+        """A planted flow takes over every statistic (bytes, packets, sizes, timing, flags, source port) of a labelled
+        'donor' flow of the same application, so it carries no synthetic signature; only addresses, destination port and
+        time are set. Donors come from flows set aside for planting and are used once; without them, a flow of the
+        evidence itself is copied (same application if the data has any, else same transport protocol)."""
         if self.d["flows"] is None:
             return "none"
         zone = self.cfg.asset_zone | {a: "USER" for a in self.ip_of if a.startswith("WS:")}
-        b = self.base_flows
-        donors = b[b.ndpi_master == ndpi]
-        kind = "same_application"
-        if not len(donors):
-            donors, kind = b[b.proto == proto], "same_transport"
-        dn = donors.iloc[int(self.rng.integers(len(donors)))]
-        ms = int(t.floor("min").value // 10**6) + int(dn.time_ms % 60_000)
-        self.d["flows"] = pd.concat([self.d["flows"], pd.DataFrame([{
-            "time_ms": ms, "end_ms": ms + int(dn.end_ms - dn.time_ms), "src_ip": self.ip_of[src],
-            "src_port": int(dn.src_port), "dst_ip": self.ip_of[dst], "dst_port": port, "proto": proto,
-            "bytes_in": int(dn.bytes_in), "bytes_out": int(dn.bytes_out), "pkts_in": int(dn.pkts_in),
-            "pkts_out": int(dn.pkts_out), "tcp_flags": int(dn.tcp_flags),
-            "ndpi_master": ndpi, "src_asset": src, "dst_asset": dst, "src_zone": zone[src], "dst_zone": zone[dst],
-            "time": pd.Timestamp(ms, unit="ms")}])], ignore_index=True)
+        ms = int(t.floor("min").value // 10**6) + int(self.rng.integers(60_000))
+        row = {"time_ms": ms, "src_ip": self.ip_of[src], "dst_ip": self.ip_of[dst], "dst_port": port, "proto": proto,
+               "ndpi_master": ndpi, "src_asset": src, "dst_asset": dst, "src_zone": zone[src], "dst_zone": zone[dst],
+               "time": pd.Timestamp(ms, unit="ms")}
+        pool = self.donors.get(ndpi) if self.donors is not None else None
+        if pool is not None and len(pool):
+            dn, self.donors[ndpi] = pool.iloc[0], pool.iloc[1:]
+            row.update(end_ms=ms + int(dn.FLOW_DURATION_MILLISECONDS), src_port=int(dn.L4_SRC_PORT), bytes_in=int(dn.IN_BYTES),
+                       bytes_out=int(dn.OUT_BYTES), pkts_in=int(dn.IN_PKTS), pkts_out=int(dn.OUT_PKTS), tcp_flags=int(dn.TCP_FLAGS),
+                       **{c: dn[c] for c in FLOW_STATS if c in dn})
+            kind = "reserved"
+        else:
+            b = self.base_flows
+            donors, kind = b[b.ndpi_master == ndpi], "same_application"
+            if not len(donors):
+                donors, kind = b[b.proto == proto], "same_transport"
+            dn = donors.iloc[int(self.rng.integers(len(donors)))]
+            row.update(end_ms=ms + int(dn.end_ms - dn.time_ms),
+                       **{c: dn[c] for c in ("src_port", "bytes_in", "bytes_out", "pkts_in", "pkts_out", "tcp_flags", *FLOW_STATS) if c in dn})
+        self.new_flows.append(row)
         return kind
 
     def state(self):
-        return grant_intervals(self.d["iam_events"], self.cfg), account_intervals(self.d["iam_events"])
+        if self._state is None:
+            ev = self.d["iam_events"]
+            self._state = grant_intervals(ev, self.cfg), account_intervals(ev)
+        return self._state
+
+    def drop_events(self, mask):
+        self.d["iam_events"] = self.d["iam_events"][~mask]
+        self._state = None
+
+    def team(self, ident, t):
+        """The person's project team at time t (other members only)."""
+        m = self.d["projects"]
+        m = m[(m.start <= t) & (m.end.isna() | (m.end + pd.Timedelta(days=1) > t))]
+        return set(m[m.project.isin(m[m.identity == ident].project)].identity) - {ident}
+
+    def team_access(self, ident, t):
+        """Entitlements some member of the person's current project team holds: the project may justify them."""
+        G, _ = self.state()
+        return set(G[G.identity.isin(self.team(ident, t)) & (G.granted_at <= t) & (G.revoked_at > t)].entitlement)
+
+    def justified(self, ident, t):
+        """Every entitlement the person may legitimately hold at time t: the role baseline, and whatever the business
+        function or the current project team makes plausible without conflicting with the baseline (the person's duties).
+        This is the simulator's definition of an ordinary grant (simulate_state.py); AC-06 is about everything else."""
+        role = self.d["people"].set_index("user_id").role[ident[2:]]
+        base = self.cfg.roles[role]
+        extra = set(plausible_extras(self.cfg, role)) | self.team_access(ident, t)
+        return base | {e for e in extra if not self.cfg.conflicts(e) & base}
 
     def active_humans(self, t, min_remaining_days=30):
         p = self.d["people"]
@@ -135,11 +180,13 @@ class Injector:
                               if not self.cfg.ent_privileged[b])  # keep the planted case specific to AC-01
             if partners:
                 ent = self.pick(partners)
+                unjustified = ent not in self.justified(ident, t)
                 aid = self.approval(ident, ent, t - self.lead(), "line_manager;asset_owner")
                 self.iam(t, "grant", ident, ent, aid)
                 self.used.add(ident)
                 return self.record("AC-01", "approved_conflicting_grant", ident, t,
-                                   f"{role[ident[2:]]} granted {ent}, which conflicts with a held entitlement", ent)
+                                   f"{role[ident[2:]]} granted {ent}, which conflicts with a held entitlement", ent,
+                                   unjustified=unjustified)
 
     def ac02(self):
         p = self.d["people"]
@@ -152,7 +199,7 @@ class Injector:
         term = p.set_index("user_id").termination[u]
         deadline = business_deadline(term, self.cfg.settings["leaver_grace_days"])
         ev = self.d["iam_events"]
-        self.d["iam_events"] = ev[~((ev.identity == ident) & (ev.event == "account_disable"))]
+        self.drop_events((ev.identity == ident) & (ev.event == "account_disable"))
         delay = int(self.rng.integers(2, 25))
         variant = "late_disable"
         late = deadline + pd.Timedelta(days=delay)
@@ -181,12 +228,12 @@ class Injector:
         if len(lv) and self.rng.random() < 0.7:
             owner = lv.iloc[int(self.rng.integers(len(lv)))]
             t = owner.termination - pd.Timedelta(days=int(self.rng.integers(5, 12)))
-            self.d["iam_events"] = ev[~((ev.identity == ident) & (ev.event == "owner_set") & (ev.time > t))]
+            self.drop_events((ev.identity == ident) & (ev.event == "owner_set") & (ev.time > t))
             self.iam(t, "owner_set", ident, owner=f"U:{owner.user_id}")
             variant, desc = "owner_left_not_reassigned", f"owner set to {owner.user_id}, who leaves {owner.termination:%Y-%m-%d}"
         else:
             t = self.when()
-            self.d["iam_events"] = ev[~((ev.identity == ident) & (ev.event == "owner_set") & (ev.time > t))]
+            self.drop_events((ev.identity == ident) & (ev.event == "owner_set") & (ev.time > t))
             self.iam(t, "owner_set", ident, owner="")
             variant, desc = "owner_removed", "owner cleared, no accountable person"
         self.used.add(ident)
@@ -232,13 +279,17 @@ class Injector:
                 return self.record("AC-05", "never_used", ident, t, f"{ent} approved and granted but never used", ent)
 
     def ac06(self):
+        if self.rng.random() < 0.35:
+            made = self.ac06_kept_after_project()
+            if made:
+                return made
         t = self.when(hi_week=self.weeks - 2)
         G, _ = self.state()
         role = self.d["people"].set_index("user_id").role
         for ident in self.rng.permutation(self.active_humans(t)):
             r = role[ident[2:]]
             held = set(G[(G.identity == ident) & (G.granted_at <= t) & (G.revoked_at > t)].entitlement)
-            ok = set(plausible_extras(self.cfg, r)) | self.cfg.roles[r]
+            ok = self.justified(ident, t)
             opts = [e for e in self.cfg.entitlements.entitlement if e not in ok and e not in held
                     and not self.cfg.ent_privileged[e] and not (self.cfg.conflicts(e) & held)]
             if opts:
@@ -254,7 +305,25 @@ class Injector:
                             self.auth(tu, ident, self.ws_of[ident], self.cfg.ent_asset[ent])
                 self.used.add(ident)
                 return self.record("AC-06", variant, ident, t,
-                                   f"{r} granted {ent} with a rubber-stamped approval; not justified by role", ent)
+                                   f"{r} granted {ent} with a rubber-stamped approval; not justified by role", ent, unjustified=True)
+
+    def ac06_kept_after_project(self):
+        """Privilege creep: access a project assignment justified is not revoked when the assignment ends."""
+        ev, m = self.d["iam_events"], self.d["projects"]
+        m = m[m.end.notna() & (m.end > self.start + pd.Timedelta(days=7)) & (m.end < self.end - pd.Timedelta(days=14))]
+        for r in m.iloc[self.rng.permutation(len(m))].itertuples():
+            t = r.end + pd.Timedelta(days=1)
+            if r.identity not in self.active_humans(t):
+                continue
+            rev = ev[(ev.identity == r.identity) & (ev.event == "revoke") & (ev.time >= r.end) & (ev.time < t)]
+            rev = rev[~rev.entitlement.isin(self.justified(r.identity, t + pd.Timedelta(days=5)))]
+            if len(rev):
+                self.drop_events(ev.index == rev.index[0])
+                self.used.add(r.identity)
+                ent = rev.entitlement.iloc[0]
+                return self.record("AC-06", "kept_after_project", r.identity, t,
+                                   f"{ent} was justified by {r.project}, which the holder left; access was not revoked", ent,
+                                   unjustified=True)
 
     def ac07(self):
         G, A = self.state()
@@ -338,8 +407,8 @@ class Injector:
             s = self.cfg.services.set_index("service").loc[svc]
             port, ndpi, variant = int(s.port), int(s.ndpi_id), "cleartext_standard_port"
         else:
-            src, dst, ndpi, port = self.pick(DISGUISED)
-            variant = "cleartext_disguised_port"
+            src, dst, port = self.pick(DISGUISED_ROUTES)
+            ndpi, variant = int(self.rng.choice(DISGUISED_APPS[0], p=DISGUISED_APPS[1])), "cleartext_disguised_port"
         src = self.src_for(src)
         for k in range(int(self.rng.integers(1, 6))):
             donor = self.flow(t + pd.Timedelta(minutes=int(self.rng.integers(1, 240)) * k), src, dst, port, ndpi)
@@ -372,25 +441,26 @@ def neutral_ids(d, records):
 
 
 def inject_all(d, cfg: Config):
-    s = cfg.settings["injection"]
+    s = cfg.institution["injection"]
     inj = Injector(d, cfg, s["seed"])
     plan = {"AC-07": inj.ac07, "AC-01": inj.ac01, "AC-02": inj.ac02, "AC-03": inj.ac03, "AC-04": inj.ac04, "AC-05": inj.ac05,
             "AC-06": inj.ac06, "AC-08": inj.ac08, "NW-01": lambda: inj.nw("NW-01"),
             "NW-02": lambda: inj.nw("NW-02"), "NW-03": lambda: inj.nw("NW-03"), "NW-04": inj.nw04, "NW-05": inj.nw05}
     shortfall = {}
     for crit, fn in plan.items():
-        made = 0
-        for _ in range(s["per_criterion"] * 5):
-            if made == s["per_criterion"]:
+        want, made = s["per_firewall_criterion" if crit in ("NW-01", "NW-02", "NW-03") else "per_criterion"], 0
+        for _ in range(want * 5):
+            if made == want:
                 break
             if fn() is not None:
                 made += 1
-        if made < s["per_criterion"]:
+        if made < want:
             shortfall[crit] = made
     records = pd.DataFrame(inj.records)
     for k in ("iam_events", "auth"):
         d[k] = d[k].sort_values("time", kind="stable").reset_index(drop=True)
     neutral_ids(d, records)
     if d["flows"] is not None:
+        d["flows"] = pd.concat([d["flows"], pd.DataFrame(inj.new_flows)], ignore_index=True)
         d["flows"] = d["flows"].sort_values("time_ms", kind="stable").reset_index(drop=True)
     return records, shortfall

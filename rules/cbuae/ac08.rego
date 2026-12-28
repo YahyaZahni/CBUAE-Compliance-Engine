@@ -13,9 +13,14 @@ cia_access contains a if {
 
 scope contains a.identity if some a in cia_access
 
+# every grant (also one revoked during the period) of the identities in scope
+grants := {id: es |
+	some id in scope
+	es := [e | some e in input.entitlements; e.identity == id]
+}
+
 entitled_at(id, asset, t) if {
-	some e in input.entitlements
-	e.identity == id
+	some e in grants[id]
 	lib.asset_of(e.entitlement) == asset
 	e.granted_at <= t
 	e.revoked_at > t

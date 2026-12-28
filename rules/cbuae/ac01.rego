@@ -7,11 +7,9 @@ import data.cbuae.lib
 
 scope contains id if some id in lib.held_ids
 
-violations contains {"entity": e1.identity, "detail": sprintf("%s+%s", [pair[0], pair[1]])} if {
+violations contains {"entity": id, "detail": sprintf("%s+%s", [pair[0], pair[1]])} if {
+	some id, names in lib.held_by
 	some pair in input.params.sod_pairs
-	some e1 in lib.held
-	e1.entitlement == pair[0]
-	some e2 in lib.held
-	e2.identity == e1.identity
-	e2.entitlement == pair[1]
+	pair[0] in names
+	pair[1] in names
 }

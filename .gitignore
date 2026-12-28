@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # Data: every dataset, generated evidence, answer key and experiment output.
-# All of it is rebuilt by `python reproduce.py`; the real public datasets
-# (CERT, LANL, UQ NetFlow, Amazon) must be downloaded separately (see README).
+# All of it is rebuilt by `python reproduce.py`; the public datasets
+# (CERT, UQ NetFlow, Amazon) must be downloaded separately (see README).
 # ---------------------------------------------------------------------------
 data/
 *.jsonl.gz

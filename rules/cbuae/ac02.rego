@@ -10,8 +10,14 @@ leavers contains i if {
 	i.disable_deadline <= input.period.end
 }
 
-used_after_deadline(i) if {
+leaver_logons := [a |
+	ids := {i.identity | some i in leavers}
 	some a in input.authentications
+	a.identity in ids
+]
+
+used_after_deadline(i) if {
+	some a in leaver_logons
 	a.identity == i.identity
 	a.t > i.disable_deadline
 }

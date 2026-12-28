@@ -3,7 +3,7 @@
     "uuid": "91289195-fa17-5e68-a1fd-6117716041e0",
     "metadata": {
       "title": "CBUAE Operational Risk Management Regulation (C 1/2026): Articles 7 and 8, thesis scope",
-      "last-modified": "2026-11-10T19:13:43+00:00",
+      "last-modified": "2026-12-28T16:28:34+00:00",
       "version": "0.1",
       "oscal-version": "1.1.3",
       "props": [
@@ -180,7 +180,7 @@
                     "value": "AC-06"
                   }
                 ],
-                "prose": "Entitlements held are justified by the holder's role and peer group, even when a formal approval exists.",
+                "prose": "Every entitlement held is justified by the holder's role, business function or current project team and does not conflict with the holder's own duties, even when a formal approval exists.",
                 "parts": [
                   {
                     "id": "cbuae-orm-7-4-5_obj_ac-06_mth",
@@ -638,7 +638,7 @@
                         "value": "AC-06"
                       }
                     ],
-                    "prose": "Entitlements held are justified by the holder's role and peer group, even when a formal approval exists.",
+                    "prose": "Every entitlement held is justified by the holder's role, business function or current project team and does not conflict with the holder's own duties, even when a formal approval exists.",
                     "parts": [
                       {
                         "id": "cbuae-orm-8-6-3_obj_ac-06_mth",

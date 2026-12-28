@@ -2,33 +2,32 @@
 planted nonconformities, answer key and time-based split.
 
   python -m cbuae_conformity.pipeline sample            # build the sample raw data, then process it
-  python -m cbuae_conformity.pipeline run --raw DIR     # process real public datasets placed under DIR
+  python -m cbuae_conformity.pipeline run --data public # process the public datasets composed by prepare_public.py
 """
 import argparse
 import json
-import shutil
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from . import entities, ocsf, policy_variants
-from .config import ROOT, load_config
+from .config import ROOT, add_data_option, load_config, renew, workspace
+from .formats import FLOW_STATS
 from .inject import inject_all
 from .sample_data import write_sample
 from .truth import account_intervals, build_cases, grant_intervals
 
-LOG = {"cert": "CERT r6.2 logon.csv", "lanl": "LANL auth.txt"}
-
 
 def write_ocsf(d, out: Path):
     counts = {}
+    log = {"cert": "CERT r6.2 logon.csv", "lanl": d["meta"].get("server_log", "LANL auth.txt")}
     a = d["auth"].reset_index(drop=True)
     a["uid"] = [f"AUTH-{i:07d}" for i in range(len(a))]
     counts["3002_authentication"] = ocsf.write_jsonl_gz(
         (ocsf.authentication(r.uid, r.time.value // 10**6, r.identity, str(r.account_name), str(r.src_host), str(r.dst_host),
                              str(r.dst_asset), 1 if r.activity == "Logon" else 2, bool(r.success), int(r.logon_type),
-                             LOG[r.source], int(r.auth_protocol), src_asset=str(r.src_asset) if pd.notna(r.src_asset) else None)
+                             log[r.source], int(r.auth_protocol), src_asset=str(r.src_asset) if pd.notna(r.src_asset) else None)
          for r in a.itertuples()), out / "3002_authentication.jsonl.gz")
     ev = d["iam_events"]
     ent_asset = d["cfg"].ent_asset
@@ -56,10 +55,12 @@ def write_ocsf(d, out: Path):
     if f is not None:
         f = f.reset_index(drop=True)
         f["uid"] = [f"FLOW-{i:07d}" for i in range(len(f))]
+        have = [c for c in FLOW_STATS if c in f]
+        stats = f[have].astype(int).rename(columns=str.lower).to_dict("records") if have else [None] * len(f)
         counts["4001_network_activity"] = ocsf.write_jsonl_gz(
             (ocsf.network_activity(r.uid, r.time_ms, r.end_ms, r.src_ip, r.src_port, r.dst_ip, r.dst_port, r.proto,
                                    r.src_asset, r.dst_asset, r.src_zone, r.dst_zone, r.bytes_in, r.bytes_out, r.pkts_in,
-                                   r.pkts_out, r.tcp_flags, "UQ NetFlow v3") for r in f.itertuples()),
+                                   r.pkts_out, r.tcp_flags, "UQ NetFlow v3", st) for r, st in zip(f.itertuples(), stats)),
             out / "4001_network_activity.jsonl.gz")
         # hidden ground truth: application protocol per flow (never given to the checkers)
         cleartext = d["cfg"].cleartext_ndpi
@@ -73,6 +74,7 @@ def write_snapshots(d, cfg, P, out: Path):
     G = grant_intervals(d["iam_events"], cfg)
     A = account_intervals(d["iam_events"])
     owners = d["iam_events"][d["iam_events"].event == "owner_set"]
+    owned = {i: list(zip(g.time, g.owner)) for i, g in owners.sort_values("time", kind="stable").groupby("identity")}
     base = cfg.roles
     role = d["people"].assign(identity="U:" + d["people"].user_id).set_index("identity").role
     ent_rows, id_rows, fw_rows = [], [], []
@@ -82,12 +84,11 @@ def write_snapshots(d, cfg, P, out: Path):
             ent_rows.append({"period": p.period, "snapshot_at": p.end, "identity": r.identity, "entitlement": r.entitlement,
                              "asset_id": r.asset_id, "privileged": r.privileged, "granted_at": r.granted_at,
                              "approval_id": r.approval_id, "in_role_baseline": r.entitlement in base.get(role.get(r.identity, ""), set())})
-        for ident, a in A.iterrows():
+        for a in A.itertuples():
             if a.created_at <= p.end:
-                o = owners[(owners.identity == ident) & (owners.time <= p.end)]
-                id_rows.append({"period": p.period, "snapshot_at": p.end, "identity": ident,
-                                "status": "enabled" if a.disabled_at > p.end else "disabled",
-                                "owner": o.owner.iloc[-1] if len(o) else ""})
+                o = [w for t, w in owned.get(a.Index, ()) if t <= p.end]
+                id_rows.append({"period": p.period, "snapshot_at": p.end, "identity": a.Index,
+                                "status": "enabled" if a.disabled_at > p.end else "disabled", "owner": o[-1] if o else ""})
         fw = d["firewall_rules"]
         live = fw[(fw.valid_from <= p.end) & (fw.valid_to.isna() | (fw.valid_to > p.end))]
         fw_rows += [{"period": p.period, "snapshot_at": p.end, **r} for r in live.drop(columns=["valid_to"]).to_dict("records")]
@@ -99,6 +100,7 @@ def write_snapshots(d, cfg, P, out: Path):
     d["approvals"].to_csv(out / "approvals.csv", index=False)
     hr = d["people"][["user_id", "role", "start", "termination"]].assign(identity=lambda x: "U:" + x.user_id)
     hr.to_csv(out / "hr_people.csv", index=False)
+    d["projects"].to_csv(out / "hr_projects.csv", index=False)
     d["identities"].to_csv(out / "identity_registry.csv", index=False)
     return {"entitlement_rows": len(ent_rows), "identity_rows": len(id_rows), "firewall_rule_rows": len(fw_rows)}
 
@@ -134,11 +136,10 @@ def split_periods(P, s):
     return P
 
 
-def run(raw: Path, out: Path):
-    cfg = load_config()
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "truth").mkdir(parents=True)
+def run(raw: Path, out: Path, institution="sample"):
+    cfg = load_config(institution)
+    renew(out, "Evidence base and answer key of one institution, written by pipeline.py. No checker reads truth/.")
+    (out / "truth").mkdir()
     d = entities.load(raw, cfg)
     d["cfg"] = cfg
     inj, shortfall = inject_all(d, cfg)
@@ -150,8 +151,8 @@ def run(raw: Path, out: Path):
     P.to_csv(out / "periods.csv", index=False)
     counts = write_ocsf(d, out / "ocsf")
     snaps = write_snapshots(d, cfg, P, out / "state")
-    pk = policy_variants.build(out / "policy" / "variants", cfg.settings["injection"]["policy_variants"],
-                               cfg.settings["injection"]["seed"])
+    pv = cfg.settings["policy_variants"]
+    pk = policy_variants.build(out / "policy" / "variants", pv["count"], pv["seed"])
     pk.to_csv(out / "truth" / "answer_key_policy.csv", index=False)
     policy = json.loads((ROOT / "catalogue" / "sample_policy.json").read_text(encoding="utf-8"))
     (out / "policy" / "policy_clauses.json").write_text(json.dumps(policy_variants.clauses(policy), indent=2), encoding="utf-8")
@@ -181,15 +182,15 @@ def run(raw: Path, out: Path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["sample", "run"])
-    ap.add_argument("--raw", type=Path, default=ROOT / "data" / "raw")
-    ap.add_argument("--out", type=Path, default=ROOT / "data" / "processed" / "evidence")
+    add_data_option(ap)
+    ap.add_argument("--raw", type=Path, help="default: the raw folder of the institution chosen with --data")
+    ap.add_argument("--out", type=Path, help="default: its processed/evidence folder")
     a = ap.parse_args()
+    ws = workspace(a.data)
+    raw = a.raw or ws.raw
     if a.mode == "sample":
-        a.raw = ROOT / "data" / "raw_sample"
-        if a.raw.exists():
-            shutil.rmtree(a.raw)
-        print("sample raw data:", write_sample(a.raw, load_config()))
-    s = run(a.raw, a.out)
+        print("sample raw data:", write_sample(raw, load_config()))
+    s = run(raw, a.out or ws.evidence, a.data)
     print(json.dumps({k: s[k] for k in ("window", "periods", "ocsf_events", "injections_not_surfacing",
                                         "nonconforming_by_source", "injection_shortfall")}, indent=2, default=str))
 

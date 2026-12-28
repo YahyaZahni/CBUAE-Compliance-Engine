@@ -5,12 +5,13 @@ behaviour exactly) and deliberately broken rules for others (each should be stop
 """
 import json
 import re
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from cbuae_conformity import policy_reader, step3
-from cbuae_conformity.config import ROOT
+from cbuae_conformity import policy_reader, rules, step3
+from cbuae_conformity.config import ROOT, Workspace
 from cbuae_conformity.llm_client import parse_json
 
 BROKEN = {
@@ -53,6 +54,7 @@ def tmp_step3(tmp_path, monkeypatch):
     monkeypatch.setattr(step3, "OUT", tmp_path)
     monkeypatch.setattr(step3, "CAND", tmp_path / "rule_candidates")
     monkeypatch.setattr(step3, "APPROVED", tmp_path / "approved")
+    monkeypatch.setattr(Workspace, "step", lambda self, n: tmp_path)       # the tests must not overwrite real results
     return tmp_path
 
 
@@ -77,6 +79,14 @@ def test_behaviour_matches_reference(tmp_step3):
     sc = step3.evaluate("candidates").set_index("criterion")
     assert (sc.agreement_with_reference == 1.0).all()
     assert (sc.recall == 1.0).all() and (sc.precision == 1.0).all()
+
+
+def test_determinations_come_in_a_fixed_order(monkeypatch):
+    """Python visits a set in another order in every run, and samples (the auditors' cases, for example) are drawn by row."""
+    names = [f"U:{n:03d}" for n in range(50)]
+    monkeypatch.setattr(rules, "opa_eval", lambda *_: {"ac01": {"scope": names[::-1], "violations": [{"entity": "U:007", "detail": "x"}]}})
+    d = rules.determinations(Path(), [Path("period_000.json")], {"AC-01": rules.LAYOUT["AC-01"]})
+    assert list(d.entity) == names and list(d.entity[d.determination == "nonconforming"]) == ["U:007"]
 
 
 def test_coverage_grounding():
@@ -143,7 +153,10 @@ def test_review_ui_approves(tmp_step3, monkeypatch):
     c = review_app.app.test_client()
     assert b"AC-01" in c.get("/").data
     assert b"Seeded test cases" in c.get("/rule/AC-01").data
-    c.post("/rule/AC-01/decide", data={"reviewer": "Y. Zahni", "decision": "approved", "comment": "matches POL-AC-02"})
+    answer = {"reviewer": "Y. Zahni", "decision": "approved", "comment": "matches POL-AC-02"}
+    assert c.post("/rule/AC-01/decide", data=answer, headers={"Origin": "https://example.com"}).status_code == 403
+    assert not (tmp_step3 / "approved" / "ac01.rego").exists()
+    c.post("/rule/AC-01/decide", data=answer, headers={"Origin": "http://localhost"})
     assert (tmp_step3 / "approved" / "ac01.rego").exists()
     log = [json.loads(x) for x in (tmp_step3 / "review_log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert log[0]["decision"] == "approved" and len(log[0]["rule_sha256"]) == 64

@@ -17,7 +17,8 @@ each request. Tools, project instructions, settings and session history are swit
 empty directory. Set LLM_MODEL to a full model id rather than an alias such as "sonnet", so the log names one
 model; the id the service actually answered with is saved as `resolved_models`.
 Every call (prompt, response, model, time) is saved under data/llm_runs/<sha256>.json. provider=replay answers from
-that log only, so an experiment can be re-scored exactly without calling a model again.
+that log only, so an experiment can be re-scored exactly without calling a model again; it finds answers obtained
+through the API and, if there is none, answers obtained through Claude Code. LLM_MODEL must name the same model.
 Calls use temperature 0 unless LLM_TEMPERATURE is set (some hosted models reject the parameter: set
 LLM_TEMPERATURE=default to leave it out). A non-zero setting is part of the log key, so runs never mix.
 """
@@ -29,6 +30,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .config import ROOT
@@ -83,7 +85,11 @@ def _claude_cli(model, system, user, timeout=900):
     if r.returncode != 0 or res.get("is_error") or not isinstance(res.get("result"), str):
         raise LLMError(f"claude returned an error (a usage limit ends a run this way; calls already answered are "
                        f"kept, so run the same command again later): {str(res.get('result'))[:500]}")
-    return res["result"], {"resolved_models": sorted(res.get("modelUsage") or {}), "usage": res.get("usage")}
+    # Claude Code may use a small helper model for its own housekeeping; the per-model token counts show which model
+    # wrote the answer (the one with the output tokens of the answer), so the log keeps them.
+    per_model = {m: {k: u.get(k) for k in ("inputTokens", "outputTokens", "cacheCreationInputTokens", "cacheReadInputTokens")}
+                 for m, u in (res.get("modelUsage") or {}).items()}
+    return res["result"], {"resolved_models": sorted(per_model), "usage": res.get("usage"), "usage_by_model": per_model}
 
 
 class LLM:
@@ -96,15 +102,36 @@ class LLM:
             raise LLMError("set LLM_MODEL")
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-    def key(self, system, user):
-        tag = "" if self.temperature == 0 else f"\ntemperature={self.temperature}"
-        if self.provider == "claude_cli":
-            tag += "\nvia=claude_cli"   # answers obtained through Claude Code are never mixed with API answers
+    def key(self, system, user, provider=None):
+        cli = (provider or self.provider) == "claude_cli"      # answers obtained through Claude Code are never mixed with API answers
+        tag = "\ntemperature=None\nvia=claude_cli" if cli else "" if self.temperature == 0 else f"\ntemperature={self.temperature}"
         return hashlib.sha256(f"{self.model}\n{system}\n{user}{tag}".encode()).hexdigest()
+
+    def prefetch(self, prompts, workers=4):
+        """Answer many (system, user) prompts at the same time, so that the call log holds them before the ordinary,
+        sequential code asks for them. Results are the same as without it; only the waiting time changes. The first
+        error (for example a usage limit) stops the prompts not yet sent; answers already received stay in the log."""
+        todo = [p for p in dict.fromkeys(prompts) if not (LOG_DIR / f"{self.key(*p)}.json").exists()]
+        if self.provider == "replay" or not todo:
+            return
+        stop = []
+
+        def one(p):
+            if not stop:
+                try:
+                    self.complete(*p)
+                except LLMError as e:
+                    stop.append(str(e))
+        with ThreadPoolExecutor(max(1, workers)) as ex:
+            list(ex.map(one, todo))
+        if stop:
+            print("LLM stopped early:", stop[0])
 
     def complete(self, system: str, user: str, max_tokens=4000) -> str:
         k = self.key(system, user)
         path = LOG_DIR / f"{k}.json"
+        if self.provider == "replay" and not path.exists():
+            path = LOG_DIR / f"{self.key(system, user, 'claude_cli')}.json"
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))["response"]
         if self.provider == "replay":

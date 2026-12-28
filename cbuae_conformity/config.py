@@ -1,4 +1,5 @@
 """Shared configuration: thresholds, institution model (assets, entitlements, roles, zones, services)."""
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -6,12 +7,12 @@ import pandas as pd
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+CONFIG = ROOT / "config"
 
 
 def opa_path() -> str:
     """Open Policy Agent binary: $OPA_BIN, else bin/opa(.exe) in the project, else `opa` on the PATH."""
     import os
-    import shutil
     if os.environ.get("OPA_BIN"):
         return os.environ["OPA_BIN"]
     for name in ("opa", "opa.exe"):
@@ -21,12 +22,59 @@ def opa_path() -> str:
     if not found:
         raise FileNotFoundError("Open Policy Agent not found: put it in bin/, on the PATH, or set OPA_BIN")
     return found
-CONFIG = ROOT / "config"
+
+
+@dataclass(frozen=True)
+class Workspace:
+    """Folders of one assessed institution: `sample` (synthetic, built in) or `public` (composed from published
+    datasets by prepare_public.py). Nothing generated for one is ever mixed with the other."""
+    name: str
+    raw: Path
+    data: Path
+
+    @property
+    def evidence(self):
+        return self.data / "processed" / "evidence"
+
+    @property
+    def rule_inputs(self):
+        return self.data / "processed" / "rule_inputs"
+
+    @property
+    def reference(self):
+        return self.data / "processed" / "reference_rule_determinations.csv"
+
+    def step(self, n):
+        return self.data / f"step{n}"
+
+
+def workspace(name="sample") -> Workspace:
+    data = ROOT / "data"
+    return {"sample": Workspace("sample", data / "raw_sample", data),
+            "public": Workspace("public", data / "raw", data / "public")}[name]
+
+
+def add_data_option(parser):
+    parser.add_argument("--data", choices=["sample", "public"], default="sample",
+                        help="institution to work on: the built-in synthetic sample or the composed public datasets")
+
+
+def renew(folder: Path, note: str):
+    """Empty a folder of generated data and leave a note in it that says what it holds. A folder with files but without such
+    a note was not written by this program: it is left alone."""
+    mark = folder / "DATA_README.txt"
+    if folder.exists():
+        if any(folder.iterdir()) and not mark.exists():
+            raise SystemExit(f"{folder} holds files that this program did not write: move them away first")
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    mark.write_text(note + "\n", encoding="utf-8")
 
 
 @dataclass
 class Config:
     settings: dict
+    institution: dict        # settings.institutions entry of the institution being assessed
     assets: pd.DataFrame
     entitlements: pd.DataFrame
     roles: dict              # role -> set(baseline entitlements)
@@ -71,7 +119,7 @@ class Config:
         return {b for a, b, _ in self.sod_pairs if a == ent} | {a for a, b, _ in self.sod_pairs if b == ent}
 
 
-def load_config(config_dir: Path = CONFIG) -> Config:
+def load_config(institution: str = "sample", config_dir: Path = CONFIG) -> Config:
     settings = yaml.safe_load((config_dir / "settings.yaml").read_text(encoding="utf-8"))
     assets = pd.read_csv(config_dir / "assets.csv")
     assets["critical_information_asset"] = assets.critical_information_asset.astype(bool)
@@ -85,7 +133,7 @@ def load_config(config_dir: Path = CONFIG) -> Config:
     services = pd.read_csv(config_dir / "services.csv")
     services["encrypted"] = services.encrypted.astype(bool)
     services["prohibited"] = services.prohibited.astype(bool)
-    cfg = Config(settings, assets, ents, roles, role_function, sod, zm, services)
+    cfg = Config(settings, settings["institutions"][institution], assets, ents, roles, role_function, sod, zm, services)
     cfg.port_service = {(r.protocol, int(r.port)): r.service for r in services.itertuples()}
     # sanity: every baseline / entitlement must reference known objects
     known = set(ents.entitlement)

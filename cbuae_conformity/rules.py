@@ -4,14 +4,15 @@ The same runner evaluates the reference rules (rules/cbuae, written by the resea
 LLM-generated rules (Step 3), so the two can be compared on behaviour, not wording.
 """
 import json
+import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
 
-from .config import ROOT, opa_path
+from .config import opa_path
 
-OPA = None  # resolved lazily by config.opa_path()
 # criterion -> (package, scope set, violation set)
 LAYOUT = {
     "AC-01": ("ac01", "scope", "violations"), "AC-02": ("ac02", "scope", "violations"),
@@ -32,10 +33,11 @@ def opa_eval(rule_dir: Path, input_path: Path) -> dict:
 
 
 def determinations(rule_dir: Path, input_paths, layout=LAYOUT) -> pd.DataFrame:
-    rows = []
-    for path in input_paths:
-        period = json.loads(path.read_text(encoding="utf-8"))["period"]["id"]
-        out = opa_eval(rule_dir, path)
+    rows, input_paths = [], list(input_paths)
+    with ThreadPoolExecutor(max(1, min(10, (os.cpu_count() or 2) - 4))) as ex:      # periods are independent OPA processes
+        results = list(ex.map(lambda p: opa_eval(rule_dir, p), input_paths))
+    for path, out in zip(input_paths, results):
+        period = int(path.stem.rsplit("_", 1)[1])                     # period_007.json
         for crit, (pkg, scope_key, viol_key) in layout.items():
             res = out
             for part in pkg.split("."):          # nested packages, e.g. "gen.ac02" -> data.cbuae.gen.ac02
@@ -43,10 +45,10 @@ def determinations(rule_dir: Path, input_paths, layout=LAYOUT) -> pd.DataFrame:
             bad = {}
             for v in res.get(viol_key, []):
                 bad.setdefault(v["entity"], []).append(v["detail"])
-            for ent in set(res.get(scope_key, [])) | set(bad):
+            for ent in sorted(set(res.get(scope_key, [])) | set(bad)):        # a set has another order in every run
                 rows.append({"criterion": crit, "entity": ent, "period": period,
                              "determination": "nonconforming" if ent in bad else "conforming",
-                             "detail": ";".join(sorted(bad.get(ent, [])))[:300]})
+                             "detail": ";".join(sorted(bad.get(ent, [])))})
     return pd.DataFrame(rows)
 
 

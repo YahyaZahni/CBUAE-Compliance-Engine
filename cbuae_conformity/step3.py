@@ -6,20 +6,23 @@
   python -m cbuae_conformity.step3 evaluate     # behaviour of validated/approved rules on the evidence
   python -m cbuae_conformity.step3 review       # start the reviewer UI (http://127.0.0.1:5000)
 
-The LLM is configured with environment variables (see llm_client.py). Results go to data/step3/.
+`inputs` and `evaluate` take --data public to work on the composed public datasets. The policy is the same for both
+institutions, so coverage and translation are run once and their results stay in data/step3/.
+The LLM is configured with environment variables (see llm_client.py).
 """
 import argparse
 import json
 import shutil
-from pathlib import Path
 
 import pandas as pd
 from sklearn.metrics import cohen_kappa_score
 
 from . import rules
-from .config import ROOT
+from .config import ROOT, add_data_option, load_config, workspace
 from .llm_client import LLM, LLMError
-from .policy_reader import KeywordBaseline, check_coverage, flatten, load_catalogue, package_for, translate
+from .metrics import f1_interval, mcnemar, rates
+from .policy_reader import (COVERAGE_SYSTEM, TRANSLATE_SYSTEM, KeywordBaseline, check_coverage, coverage_prompt, flatten,
+                            load_catalogue, package_for, translate, translate_prompt)
 
 EV = ROOT / "data" / "processed" / "evidence"
 OUT = ROOT / "data" / "step3"
@@ -34,24 +37,23 @@ def load_variants():
 
 
 def metrics(df, pred_col="pred", truth_col="truth"):
-    """Positive class = nonconforming (topic not addressed)."""
+    """Positive class = nonconforming (topic not addressed). A malformed answer (no_answer) is never correct: it is a miss
+    on a nonconforming topic and an error on a conforming one, so accuracy compares the labels themselves."""
     y = df[truth_col].eq("nonconforming")
     p = df[pred_col].eq("nonconforming")
-    tp, fp, fn = int((y & p).sum()), int((~y & p).sum()), int((y & ~p).sum())
-    prec = tp / (tp + fp) if tp + fp else float("nan")
-    rec = tp / (tp + fn) if tp + fn else float("nan")
-    # "no_answer" (malformed model output) is never correct: it is a miss on a nonconforming topic and an error on a
-    # conforming one, so accuracy compares the labels themselves.
-    return {"n": len(df), "tp": tp, "fp": fp, "fn": fn, "tn": int((~y & df[pred_col].eq("conforming")).sum()),
-            "no_answer": int(df[pred_col].eq("no_answer").sum()), "precision": prec, "recall": rec,
-            "f1": 2 * prec * rec / (prec + rec) if prec + rec else float("nan"),
+    n = {"tp": int((y & p).sum()), "fp": int((~y & p).sum()), "fn": int((y & ~p).sum()),
+         "tn": int((~y & df[pred_col].eq("conforming")).sum())}
+    return {"n": len(df), **n, "no_answer": int(df[pred_col].eq("no_answer").sum()), **{k: float(v) for k, v in rates(**n).items()},
             "accuracy": float((df[pred_col] == df[truth_col]).mean()),
             "kappa": float(cohen_kappa_score(df[truth_col], df[pred_col])) if y.nunique() > 1 else float("nan")}
 
 
-def coverage(llm):
+def coverage(llm, workers=1):
     reqs, crit = load_catalogue()
     variants = load_variants()
+    if llm is not None and workers > 1:
+        topics = [c for c in crit.values() if c["level"] == "document"]
+        llm.prefetch([(COVERAGE_SYSTEM, coverage_prompt(v, topics, reqs)) for v in variants.values()], workers)
     key = pd.read_csv(EV / "truth" / "answer_key_policy.csv")
     names = sorted(variants)
     train = [n for n in names if n != "POLICY-V00"][: (len(names) - 1) // 2]
@@ -69,9 +71,9 @@ def coverage(llm):
                                  "pred": "no_answer" if not r["answered"] else "conforming" if r["addressed"] else "nonconforming",
                                  "clause_ids": r["clause_ids"],
                                  "invalid_citations": r["invalid_citations"], "ungrounded": r["model_said_addressed"] and not r["addressed"]})
-            except LLMError as e:
-                print("LLM skipped:", e)
-                llm = None
+            except LLMError as e:              # an incomplete run is not reported: the versions answered so far are no fair sample
+                print("LLM results left out, answers are missing:", e)
+                llm, rows = None, [r for r in rows if not r["method"].startswith("llm")]
     res = pd.DataFrame(rows).merge(key, on=["entity", "criterion"])
     res["split"] = res.entity.map(lambda n: "train" if n in train else "test")
     OUT.mkdir(parents=True, exist_ok=True)
@@ -84,14 +86,28 @@ def coverage(llm):
                             "accuracy": float((ge.pred == ge.truth).mean())})
     s = pd.DataFrame(summary)
     s.to_csv(OUT / "coverage_metrics.csv", index=False)
+    if res.method.nunique() == 2:                    # LLM against the keyword baseline, on the test versions only
+        cases = res[res.split == "test"].assign(period=0, determination=lambda x: x.pred)
+        a, b = (cases[cases.method.str.startswith(m)] for m in ("llm", "keyword"))
+        k = a[["criterion", "entity", "period", "truth"]].reset_index(drop=True)
+        # one vote per policy version: the topics of one version were judged in one answer
+        by_version = [x.assign(criterion="8.6", entity=x.entity, period=x.criterion) for x in (a, b, k)]
+        test = {**mcnemar(*by_version), **{f"f1_interval_{n}": f1_interval(x, by_version[2]) for n, x in zip(("llm", "keyword"), by_version)}}
+        (OUT / "coverage_test.json").write_text(json.dumps(test, indent=2), encoding="utf-8")
+        wrong = res[res.method.str.startswith("llm") & (res.pred != res.truth)]
+        wrong.groupby(["criterion", "edit", "split"]).size().rename("wrong_answers").reset_index() \
+            .to_csv(OUT / "coverage_llm_errors_by_topic.csv", index=False)
+        print("LLM vs keyword baseline on the test versions:", test)
     print(f"keyword threshold (fit on {len(train)} training variants): {kb.threshold:.2f}")
     return s
 
 
-def translate_all(llm, criteria):
+def translate_all(llm, criteria, workers=1):
     reqs, crit = load_catalogue()
     policy = json.loads((ROOT / "catalogue" / "sample_policy.json").read_text(encoding="utf-8"))
     clauses = {c["id"]: c["text"] for c in flatten(policy)}
+    if workers > 1:
+        llm.prefetch([(TRANSLATE_SYSTEM, translate_prompt(c, crit, reqs, clauses)) for c in criteria], workers)
     CAND.mkdir(parents=True, exist_ok=True)
     rows = []
     for cid in criteria:
@@ -111,11 +127,12 @@ def translate_all(llm, criteria):
     return df
 
 
-def evaluate(rule_source):
+def evaluate(rule_source, ws=workspace()):
     """Run generated rules (candidates that passed the validator, or reviewer-approved ones) on every period and
     compare with the answer key and with the reference rules."""
     src = CAND if rule_source == "candidates" else APPROVED
-    work = OUT / "eval_rules"
+    out = ws.step(3)
+    work = out / "eval_rules"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -129,31 +146,32 @@ def evaluate(rule_source):
         if ok:
             shutil.copy(rego, work / f"{stem}.rego")
             layout[cid] = (package_for(cid).replace("cbuae.", ""), "scope", "violations")
-    inputs = sorted((ROOT / "data" / "processed" / "rule_inputs").glob("period_*.json"))
-    key = pd.read_csv(EV / "truth" / "answer_key_technical.csv")
+    inputs = sorted(ws.rule_inputs.glob("period_*.json"))
+    key = pd.read_csv(ws.evidence / "truth" / "answer_key_technical.csv")
     if not layout:
         print("no rules to evaluate")
         return None
     det = rules.determinations(work, inputs, layout)
-    ref = pd.read_csv(ROOT / "data" / "processed" / "reference_rule_determinations.csv")
+    ref = pd.read_csv(ws.reference)
     sc = rules.score(det, key[key.criterion.isin(layout)])
     agree = det.merge(ref, on=["criterion", "entity", "period"], how="outer", suffixes=("_gen", "_ref")).fillna("not_assessed")
     sc["agreement_with_reference"] = sc.criterion.map(
         agree.groupby("criterion").apply(lambda g: float((g.determination_gen == g.determination_ref).mean())))
-    sc.to_csv(OUT / f"translation_behaviour_{rule_source}.csv", index=False)
+    sc.to_csv(out / f"translation_behaviour_{rule_source}.csv", index=False)
     return sc
 
 
-def build_inputs():
-    from .config import load_config
+def build_inputs(ws=workspace()):
     from .rule_input import EvidenceView
-    paths = EvidenceView(EV, load_config()).write_all(ROOT / "data" / "processed" / "rule_inputs")
+    if ws.rule_inputs.exists():
+        shutil.rmtree(ws.rule_inputs)
+    paths = EvidenceView(ws.evidence, load_config(ws.name)).write_all(ws.rule_inputs)
     det = rules.determinations(ROOT / "rules" / "cbuae", paths)
-    det.to_csv(ROOT / "data" / "processed" / "reference_rule_determinations.csv", index=False)
-    key = pd.read_csv(EV / "truth" / "answer_key_technical.csv")
+    det.to_csv(ws.reference, index=False)
+    key = pd.read_csv(ws.evidence / "truth" / "answer_key_technical.csv")
     sc = rules.score(det, key[key.criterion.isin(rules.LAYOUT)])   # AC-06 is judgement-based: no rule, see Step 4
-    OUT.mkdir(parents=True, exist_ok=True)
-    sc.to_csv(OUT / "reference_rules_vs_answer_key.csv", index=False)
+    ws.step(3).mkdir(parents=True, exist_ok=True)
+    sc.to_csv(ws.step(3) / "reference_rules_vs_answer_key.csv", index=False)
     return sc
 
 
@@ -163,16 +181,18 @@ def main():
     ap.add_argument("--criteria", default=",".join(RULE_CRITERIA))
     ap.add_argument("--rules", choices=["candidates", "approved"], default="candidates")
     ap.add_argument("--no-llm", action="store_true", help="coverage: keyword baseline only")
+    ap.add_argument("--workers", type=int, default=4, help="LLM calls sent at the same time (coverage, translate)")
+    add_data_option(ap)
     a = ap.parse_args()
     pd.set_option("display.width", 200)
     if a.cmd == "inputs":
-        print(build_inputs().to_string(index=False))
+        print(build_inputs(workspace(a.data)).to_string(index=False))
     elif a.cmd == "coverage":
-        print(coverage(None if a.no_llm else LLM()).to_string(index=False))
+        print(coverage(None if a.no_llm else LLM(), a.workers).to_string(index=False))
     elif a.cmd == "translate":
-        print(translate_all(LLM(), a.criteria.split(",")).to_string(index=False))
+        print(translate_all(LLM(), a.criteria.split(","), a.workers).to_string(index=False))
     elif a.cmd == "evaluate":
-        r = evaluate(a.rules)
+        r = evaluate(a.rules, workspace(a.data))
         if r is not None:
             print(r.to_string(index=False))
     else:

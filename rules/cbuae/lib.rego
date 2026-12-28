@@ -18,10 +18,11 @@ enabled_ids contains i.identity if {
 	enabled(i)
 }
 
-identity(id) := i if {
-	some i in input.identities
-	i.identity == id
-}
+# Indexes. Each is built once per evaluation, so a rule looks up an identity or its entitlements directly instead of
+# scanning the whole input again for every entity.
+identity_by_id := {i.identity: i | some i in input.identities}
+
+identity(id) := identity_by_id[id]
 
 # entitlements held at the end of the period
 held contains e if {
@@ -32,6 +33,12 @@ held contains e if {
 }
 
 held_ids contains e.identity if some e in held
+
+# the same as {identity: set of entitlement names}
+held_by := {id: names |
+	some id in held_ids
+	names := {e.entitlement | some e in held; e.identity == id}
+}
 
 asset_of(ent) := input.params.entitlements[ent].asset_id
 

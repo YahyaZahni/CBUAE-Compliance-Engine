@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from cbuae_conformity import ocsf
-from cbuae_conformity.config import business_deadline, load_config
+from cbuae_conformity.config import business_deadline, load_config, renew
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,10 +39,34 @@ def test_ocsf_validator():
 
 @pytest.fixture(scope="module")
 def sample_run(tmp_path_factory):
-    out = tmp_path_factory.mktemp("evidence")
-    subprocess.run([sys.executable, "-m", "cbuae_conformity.pipeline", "sample", "--out", str(out)], cwd=ROOT, check=True,
-                   capture_output=True)
-    return out
+    """A sample of its own: the other test files read the one in data/ at the same time."""
+    out = tmp_path_factory.mktemp("sample")
+    subprocess.run([sys.executable, "-m", "cbuae_conformity.pipeline", "sample", "--raw", str(out / "raw"), "--out", str(out / "evidence")],
+                   cwd=ROOT, check=True, capture_output=True)
+    return out / "evidence"
+
+
+def test_same_events_give_the_same_file(tmp_path):
+    """A fingerprint in the manifest (governance.py) must change with the evidence, not with the time of writing."""
+    e = [{"time": n, "message": "é"} for n in range(3)]
+    for name, clock in (("a", 1_700_000_000), ("b", 1_800_000_000)):
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr("time.time", lambda c=clock: c)
+            ocsf.write_jsonl_gz(e, tmp_path / name / "events.jsonl.gz", check=False)
+    a, b = ((tmp_path / n / "events.jsonl.gz").read_bytes() for n in "ab")
+    assert a == b and list(ocsf.read_jsonl_gz(tmp_path / "a" / "events.jsonl.gz")) == e
+
+
+def test_a_folder_of_somebody_else_is_not_emptied(tmp_path):
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine" / "chapter.txt").write_text("work of a week", encoding="utf-8")
+    with pytest.raises(SystemExit, match="did not write"):
+        renew(tmp_path / "mine", "generated")
+    assert (tmp_path / "mine" / "chapter.txt").exists()
+    renew(tmp_path / "new", "generated")
+    (tmp_path / "new" / "old.csv").write_text("x", encoding="utf-8")
+    renew(tmp_path / "new", "generated again")
+    assert [p.name for p in (tmp_path / "new").iterdir()] == ["DATA_README.txt"]
 
 
 def test_every_injection_surfaces(sample_run):
@@ -124,20 +148,24 @@ def test_planted_logons_look_like_ordinary_ones(sample_run):
     assert found >= 12
 
 
-def test_planted_flows_reuse_real_flow_statistics(sample_run):
+def test_planted_flows_look_like_ordinary_ones(sample_run):
+    """A planted flow has the statistics of a labelled flow set aside for planting: the same fields as every other flow, and
+    no twin in the evidence that duplicate detection could find."""
     inj = pd.read_csv(sample_run / "truth" / "injections.csv", parse_dates=["time"])
     ev = list(ocsf.read_jsonl_gz(sample_run / "ocsf" / "4001_network_activity.jsonl.gz"))
 
     def stats(e):
         return (e["traffic"]["bytes_in"], e["traffic"]["bytes_out"], e["traffic"]["packets_in"], e["traffic"]["packets_out"],
-                e["duration"], e["connection_info"]["tcp_flags"], e["src_endpoint"]["port"])
-    seen = Counter(stats(e) for e in ev)
-    # planted flows are told apart from ordinary ones on the same route only by the hidden application label
+                e["duration"], e["src_endpoint"]["port"])
+
+    def fields(e):
+        return tuple(sorted(e)), tuple(sorted(e["unmapped"]["netflow_v3"])), e["connection_info"]["protocol_num"]
+    twins, shapes = Counter(stats(e) for e in ev), Counter(fields(e) for e in ev)
     label = pd.read_csv(sample_run / "truth" / "flow_application_labels.csv").set_index("uid").ndpi_master
     svc = load_config().services.set_index("service")
     found = 0
     for r in inj[inj.criterion.isin(["NW-04", "NW-05"])].itertuples():
-        assert "donor=same_" in r.description, r.injection_id
+        assert "donor=reserved" in r.description, r.injection_id
         src = r.description.split("->")[0]
         if r.criterion == "NW-04":
             s = svc.loc[r.description.split(";")[0].rsplit(":", 1)[1]]
@@ -150,9 +178,16 @@ def test_planted_flows_reuse_real_flow_statistics(sample_run):
                 and t - 60_000 <= e["time"] <= t + 5 * 240 * 60_000]
         assert hits, r.injection_id
         for e in hits:
-            assert seen[stats(e)] >= 2, r.injection_id   # the same statistics occur on at least one other flow
+            assert twins[stats(e)] == 1 and shapes[fields(e)] > 100, r.injection_id
             found += 1
     assert found >= 24
+
+
+def test_a_leaver_keeps_no_account_without_a_planted_reason(sample_run):
+    """Departure dates come from the HR record and the last workstation logon, not from the end of a monthly snapshot."""
+    key = pd.read_csv(sample_run / "truth" / "answer_key_technical.csv")
+    bad = key[(key.criterion == "AC-02") & (key.truth == "nonconforming")]
+    assert len(bad) and (bad.truth_source != "natural").all()
 
 
 def test_changes_inside_the_window_are_not_all_planted(sample_run):

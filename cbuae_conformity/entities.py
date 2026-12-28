@@ -63,7 +63,7 @@ def build_public_crosswalk(raw: Path, cfg: Config, people, logon, lanl, flows, s
             if not _private(ip):
                 continue
             svc = cfg.port_service.get(("tcp", int(dom[ip]))) or cfg.port_service.get(("udp", int(dom[ip])))
-            match = [a for a in free.index if a not in used and any(svc in s for (src, dst), s in cfg.zone_matrix.items()
+            match = [a for a in free.index if a not in used and any(svc in s for (_, dst), s in cfg.zone_matrix.items()
                                                                      if dst == free.zone[a])]
             # a host whose main service is cleartext (DNS, NTP, syslog) must not become a Critical Information Asset,
             # or its normal traffic would read as a POL-CIA-02 breach
@@ -113,7 +113,11 @@ def load(raw: Path, cfg: Config):
     """Load every raw source into normalised tables keyed by institution entities."""
     raw = Path(raw)
     ldap = formats.load_cert_ldap(raw / "cert" / "LDAP")
-    people = formats.people_timeline(ldap)
+    people, projects = formats.people_timeline(ldap), formats.project_timeline(ldap)
+    hr = raw / "iam" / "identities.csv"
+    if hr.exists():     # the HR record is the authority on when somebody left; directory snapshots only date it to a month
+        left = pd.read_csv(hr, parse_dates=["hr_termination"]).set_index("identity").hr_termination
+        people["termination"] = ("U:" + people.user_id).map(left)
     logon = formats.load_cert_logon(raw / "cert" / "logon.csv")
     logon["user_id"] = logon.user.str.split("/").str[-1]
     meta_path = raw / "crosswalk" / "meta.json"
@@ -122,6 +126,8 @@ def load(raw: Path, cfg: Config):
     lanl = formats.load_lanl_auth(raw / "lanl" / "auth.txt", epoch) if (raw / "lanl" / "auth.txt").exists() else None
     nf_files = sorted((raw / "netflow").glob("*.csv")) if (raw / "netflow").exists() else []
     flows = pd.concat([formats.load_netflow_v3(p) for p in nf_files], ignore_index=True) if nf_files else None
+    dn_files = sorted((raw / "netflow_donors").glob("*.csv")) if (raw / "netflow_donors").exists() else []
+    donors = pd.concat([formats.load_netflow_v3(p) for p in dn_files], ignore_index=True) if dn_files else None
     if flows is not None and "netflow_shift_ms" not in meta:
         meta["netflow_shift_ms"] = int(epoch.value // 10**6 - flows.FLOW_START_MILLISECONDS.min())
     if not (raw / "crosswalk" / "identities.csv").exists():
@@ -170,7 +176,8 @@ def load(raw: Path, cfg: Config):
                           "src_ip": flows.IPV4_SRC_ADDR, "src_port": flows.L4_SRC_PORT,
                           "dst_ip": flows.IPV4_DST_ADDR, "dst_port": flows.L4_DST_PORT, "proto": flows.PROTOCOL,
                           "bytes_in": flows.IN_BYTES, "bytes_out": flows.OUT_BYTES, "pkts_in": flows.IN_PKTS,
-                          "pkts_out": flows.OUT_PKTS, "tcp_flags": flows.TCP_FLAGS, "ndpi_master": flows.ndpi_master})
+                          "pkts_out": flows.OUT_PKTS, "tcp_flags": flows.TCP_FLAGS, "ndpi_master": flows.ndpi_master,
+                          **{c: flows[c] for c in formats.FLOW_STATS if c in flows}})
         f["src_asset"] = f.src_ip.map(ipmap).fillna("EXTERNAL")
         f["dst_asset"] = f.dst_ip.map(ipmap).fillna("EXTERNAL")
         f["src_zone"] = f.src_ip.map(zmap).fillna("INTERNET")
@@ -195,11 +202,11 @@ def load(raw: Path, cfg: Config):
                     df[c] = df[c].astype(object).where(df[c].notna(), "").astype(str)
         aligned = 0
     else:
-        state = simulate_state(people, cfg, start, end, seed=cfg.settings["sample"]["seed"], grant_baseline=False)
+        state = simulate_state(people, cfg, start, end, seed=cfg.institution["seed"], grant_baseline=False)
         aligned = align_entitlements_with_activity(state, auth, cfg)
         iam.mkdir(parents=True, exist_ok=True)
         for n, df in state.items():
             df.to_csv(iam / f"{n}.csv", index=False)
-    return {"people": people, "auth": auth, "flows": f, "start": start, "end": end, "meta": meta,
+    return {"people": people, "projects": projects, "auth": auth, "flows": f, "donors": donors, "start": start, "end": end, "meta": meta,
             "unresolved_auth": int(unresolved), "composition_dropped_auth": int(after.sum()),
             "aligned_grants": aligned, **state}

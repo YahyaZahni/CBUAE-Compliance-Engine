@@ -14,10 +14,8 @@ scope contains id if {
 	some id in lib.held_ids
 }
 
-used_since_cutoff(e) if {
+used_since_cutoff := {[u.identity, u.asset_id] |
 	some u in input.last_use
-	u.identity == e.identity
-	u.asset_id == lib.asset_of(e.entitlement)
 	u.t >= cutoff
 }
 
@@ -25,5 +23,5 @@ violations contains {"entity": e.identity, "detail": e.entitlement} if {
 	window_covered
 	some e in lib.held
 	e.granted_at <= cutoff
-	not used_since_cutoff(e)
+	not [e.identity, lib.asset_of(e.entitlement)] in used_since_cutoff
 }

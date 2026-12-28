@@ -57,9 +57,8 @@ def topic_query(c, reqs):
 COVERAGE_SYSTEM = """You are a compliance analyst assessing whether a financial institution's ICT and cybersecurity
 policy addresses the topics required by Article 8.6 of the CBUAE Operational Risk Management Regulation.
 A topic is ADDRESSED only if at least one clause states a concrete obligation for it: who must do what, by when,
-or a measurable threshold. A clause that only mentions the topic, states an intention, or uses words such as
-"important", "encouraged", "may" or "will consider" without a concrete obligation does NOT address it. The
-obligation may appear under any heading and in any wording; judge the meaning, not the vocabulary.
+or a measurable threshold. A clause that merely mentions the topic, or expresses an intention or a value, does NOT
+address it. The obligation may appear under any heading and in any wording; judge the meaning, not the vocabulary.
 Answer with JSON only."""
 
 

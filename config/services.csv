@@ -4,8 +4,8 @@ https,tcp,443,91,true,false,TLS
 rdp,tcp,3389,88,true,false,RDP with TLS (assumed enforced)
 ldaps,tcp,636,91,true,false,LDAP over TLS
 kerberos,tcp,88,111,true,false,
-db-tls,tcp,1433,114,true,false,MSSQL TDS; TLS enforced by policy (assumption)
-postgres-tls,tcp,5432,19,true,false,PostgreSQL; TLS enforced by policy (assumption)
+db-tls,tcp,1433,91,true,false,MSSQL inside TLS; TLS enforced by policy (assumption)
+postgres-tls,tcp,5432,91,true,false,PostgreSQL inside TLS; TLS enforced by policy (assumption)
 smb3,tcp,445,41,true,false,SMB 2/3 with encryption (assumption)
 dns,udp,53,5,false,false,Allowed only to DNS-SRV (not a Critical Information Asset)
 ntp,udp,123,9,false,false,Allowed only to NTP on DNS-SRV
@@ -14,3 +14,6 @@ telnet,tcp,23,77,false,true,Prohibited (POL-NS-03)
 ftp,tcp,21,1,false,true,Prohibited (POL-NS-03)
 http,tcp,80,7,false,true,Prohibited to internal systems (POL-NS-03)
 smbv1,tcp,139,16,false,true,Prohibited (POL-NS-03); NetBIOS session port used as proxy
+smtp,tcp,25,3,false,false,Cleartext mail; not approved for Critical Information Assets (POL-CIA-02)
+imap,tcp,143,4,false,false,Cleartext mail; not approved for Critical Information Assets (POL-CIA-02)
+pop3,tcp,110,2,false,false,Cleartext mail; not approved for Critical Information Assets (POL-CIA-02)

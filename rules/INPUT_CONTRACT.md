@@ -21,7 +21,8 @@ input.params.services               {service: {protocol, port, encrypted, prohib
 input.params.port_service           {"tcp/443": service}
 input.params.assets                 {asset_id: {zone, cia, owner_role}}       cia = Critical Information Asset
 input.params.entitlements           {entitlement: {asset_id, privileged}}
-input.identities[_]                 {identity, kind (human|service_account|ai_agent), role, created_at, disabled_at|null,
+input.identities[_]                 {identity, kind (human|service_account|ai_agent), role, function (business function),
+                                     project (current project team, "" if none), created_at, disabled_at|null,
                                      owner|null (non-human only), hr_start|null, hr_termination|null,
                                      hr_active_until|null (end of last employed day), disable_deadline|null}
 input.entitlements[_]               {identity, entitlement, granted_at, revoked_at (far future if still held), approval|null}
@@ -35,7 +36,7 @@ input.flows[_]                      {dst_asset, src_zone, dst_zone, proto (tcp|u
 ```
 
 `data.cbuae.lib` helpers: `enabled(i)`, `enabled_ids`, `identity(id)`, `held` (entitlements held at period end by
-enabled identities), `held_ids`, `asset_of(ent)`, `privileged(ent)`, `cia(asset)`, `approved_before_grant(e)`,
+enabled identities), `held_ids`, `held_by` (object: identity -> set of entitlement names held), `asset_of(ent)`, `privileged(ent)`, `cia(asset)`, `approved_before_grant(e)`,
 `has_approver(e, who)`, `default_baseline(id)`, `service_of(proto, port)`, `zone_allows(src, dst, svc)`.
 
 The input is a point-in-time view: it holds only what was knowable at `input.period.end`. Entitlement grants after

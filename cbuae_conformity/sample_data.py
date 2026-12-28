@@ -1,15 +1,14 @@
-"""Small SAMPLE data set in the exact file formats of the public datasets, for a fictional institution.
+"""The built-in SAMPLE institution: small, fully synthetic, in the exact file formats of the public datasets.
 
-Purpose: exercise the full pipeline end to end before the real datasets are downloaded, and give a test
-fixture with fully known ground truth. Sample activity is synthetic: it must NOT be used to report model
-performance (Steps 4 and 5 are evaluated on the real public datasets).
+Purpose: exercise every step end to end without downloading anything, and give a test fixture with fully known ground
+truth. Its people, workdays and flow statistics are invented, so results on it show that the engine works, not how
+well its models perform; performance is measured on the public composition (prepare_public.py).
 
 Writes, under the target raw directory:
-  cert/LDAP/YYYY-MM.csv, cert/logon.csv          (CERT r6.2 formats)
-  lanl/auth.txt                                   (LANL auth.txt format, server authentications)
-  netflow/NF-SAMPLE-v3.csv                        (UQ NetFlow v3 column names)
-  iam/*.csv                                       (simulated institution state, see simulate_state.py)
-  crosswalk/*.csv                                 (entity resolution tables)
+  cert/LDAP/YYYY-MM.csv, cert/logon.csv   CERT r6.2 formats
+  lanl/auth.txt                           LANL auth.txt format, server authentications
+  netflow/, netflow_donors/, netflow_corpus/   UQ NetFlow v3 column names: evidence, flows for planting, training corpus
+  iam/*.csv, crosswalk/*.csv              simulated institution state and entity resolution tables
 """
 import string
 import uuid
@@ -18,26 +17,84 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .config import Config
-from .simulate_state import simulate_state
+from .compose import STAT_COLS, write_institution
+from .config import Config, renew
+from .formats import people_timeline, project_timeline
 
 ROLE_WEIGHTS = {"Teller": 14, "PaymentsOfficer": 12, "PaymentsSupervisor": 5, "Accountant": 12, "FinanceManager": 4,
                 "LoanOfficer": 12, "CreditManager": 4, "Trader": 8, "SettlementOfficer": 6, "RelationshipManager": 20,
                 "HRSpecialist": 5, "ITAdmin": 6, "DBAdmin": 3, "NetworkEngineer": 3, "Developer": 10,
                 "ChangeManager": 2, "Auditor": 4, "ComplianceOfficer": 5}
-FRONT = {"CORE-DB": "GL-APP", "CUST-DB": "PAY-APP", "HR-DB": "REPORT-SRV"}  # app tier in front of each database
-EPH = (49152, 65535)
+# Rough traffic shape per nDPI application: median packets sent and received, median duration in ms, and the share of
+# packets per size class (up to 128, 256, 512, 1024, 1514 bytes) sent and received. Invented, but with the character
+# of the protocol: TLS sends large records, Telnet and FTP control short lines, SMTP pushes data one way.
+PROFILES = {91: (13, 14, 6000, (.58, .12, .20, .06, .04), (.34, .05, .10, .08, .43)),   # TLS
+            92: (23, 22, 400, (.60, .20, .12, .06, .02), (.50, .22, .14, .08, .06)),    # SSH
+            88: (12, 10, 2800, (.55, .15, .20, .08, .02), (.45, .15, .20, .12, .08)),   # RDP
+            41: (9, 8, 1000, (.40, .35, .20, .03, .02), (.40, .30, .20, .05, .05)),     # SMB 2/3
+            7: (7, 8, 900, (.62, .02, .28, .06, .02), (.42, .02, .06, .08, .42)),       # HTTP
+            1: (22, 24, 350, (.98, .02, 0, 0, 0), (.93, .06, .01, 0, 0)),               # FTP control
+            3: (50, 42, 260, (.24, .02, .02, .04, .68), (.98, .02, 0, 0, 0)),           # SMTP
+            4: (60, 62, 800, (.98, .01, .01, 0, 0), (.76, .10, .08, .04, .02)),         # IMAP
+            77: (30, 28, 20000, (1, 0, 0, 0, 0), (.96, .03, .01, 0, 0)),                # Telnet
+            5: (1, 1, 5, (1, 0, 0, 0, 0), (.5, .5, 0, 0, 0)), 17: (2, 0, 1, (.2, .5, .3, 0, 0), (1, 0, 0, 0, 0))}  # DNS, syslog
+UDP = {5, 17}
+BINS = np.array([[52, 128], [129, 256], [257, 512], [513, 1024], [1025, 1500]])
+CLASSIFIED = [91, 92, 88, 7, 1, 3, 4, 77]     # applications in the synthetic training corpus
+
+
+def synthetic_flows(ndpi, n, rng):
+    """n flows of one application with NetFlow v3 statistics (columns compose.STAT_COLS)."""
+    pk_out, pk_in, dur, p_out, p_in = PROFILES[ndpi]
+    f, sizes = pd.DataFrame(index=range(n)), []
+    for name, med, p in (("IN", pk_out, p_out), ("OUT", pk_in, p_in)):       # NetFlow "IN" = client to server
+        k = np.maximum(med if ndpi in UDP else 4, np.rint(rng.lognormal(np.log(max(med, 1)), 0 if ndpi in UDP else 0.5, n))).astype(int) \
+            if med else np.zeros(n, int)
+        counts = rng.multinomial(k, np.array(p) / sum(p))
+        mean = rng.uniform(BINS[:, 0], BINS[:, 1], (n, 5))                    # mean size of this flow's packets per class
+        f[f"{name}_PKTS"], f[f"{name}_BYTES"] = k, np.rint((counts * mean).sum(1)).astype(int)
+        sizes.append((counts, mean))
+    counts = sizes[0][0] + sizes[1][0]
+    biggest = np.maximum(np.where(sizes[0][0] > 0, sizes[0][1], 0).max(1), np.where(sizes[1][0] > 0, sizes[1][1], 0).max(1))
+    f["LONGEST_FLOW_PKT"] = f["MAX_IP_PKT_LEN"] = np.rint(biggest).astype(int)
+    f["SHORTEST_FLOW_PKT"] = f["MIN_IP_PKT_LEN"] = rng.integers(40, 61, n)
+    for i, c in enumerate(["UP_TO_128", "128_TO_256", "256_TO_512", "512_TO_1024", "1024_TO_1514"]):
+        f[f"NUM_PKTS_{c}_BYTES"] = counts[:, i]
+    d = np.maximum(1, rng.gamma(2.0, dur / 2, n)).astype(int)
+    f["FLOW_DURATION_MILLISECONDS"] = f["DURATION_IN"] = d
+    f["DURATION_OUT"] = np.where(f.OUT_PKTS > 0, np.maximum(0, d - rng.integers(0, 5, n)), 0)
+    for side, k in (("SRC_TO_DST", f.IN_PKTS), ("DST_TO_SRC", f.OUT_PKTS)):
+        avg = d / np.maximum(k - 1, 1) * (k > 1)
+        f[f"{side}_IAT_AVG"], f[f"{side}_IAT_MIN"] = np.rint(avg).astype(int), np.rint(avg * rng.uniform(0, 0.1, n)).astype(int)
+        f[f"{side}_IAT_MAX"] = np.rint(np.minimum(avg * rng.uniform(1, 5, n), d)).astype(int)
+        f[f"{side}_IAT_STDDEV"] = np.rint(avg * rng.uniform(0.3, 1.5, n)).astype(int)
+    f["TCP_FLAGS"] = 0 if ndpi in UDP else 27
+    f["L4_SRC_PORT"] = rng.integers(49152, 65535, n)
+    return f[STAT_COLS]
+
+
+def labelled(ndpis, n, rng, day):
+    """Labelled synthetic flows in the NetFlow v3 layout, for planting and for training."""
+    parts = []
+    for a in ndpis:
+        port = {91: 443, 92: 22, 88: 3389, 7: 80, 1: 21, 3: 25, 4: 143, 77: 23}[a]
+        f = synthetic_flows(a, n, rng).assign(IPV4_SRC_ADDR="192.0.2.1", IPV4_DST_ADDR="192.0.2.2", L4_DST_PORT=port,
+                                              PROTOCOL=6, L7_PROTO=float(a), corpus="synthetic")
+        f["FLOW_START_MILLISECONDS"] = int(day.value // 10**6) + rng.integers(0, 86_400_000, n)
+        f["FLOW_END_MILLISECONDS"] = f.FLOW_START_MILLISECONDS + f.FLOW_DURATION_MILLISECONDS
+        parts.append(f)
+    return pd.concat(parts, ignore_index=True)
 
 
 def sample_people(cfg: Config, rng, start, end):
-    n = cfg.settings["sample"]["people"]
+    """One row per person: role, first and last month employed, and the project team in each month (if any)."""
+    n = cfg.institution["people"]
     roles = list(ROLE_WEIGHTS)
     w = np.array(list(ROLE_WEIGHTS.values()), float)
     months = pd.period_range(start, end - pd.Timedelta(days=1), freq="M")
     ids, rows = set(), []
     while len(ids) < n:
-        uid = "".join(rng.choice(list(string.ascii_uppercase), 3)) + f"{int(rng.integers(0, 10000)):04d}"
-        ids.add(uid)
+        ids.add("".join(rng.choice(list(string.ascii_uppercase), 3)) + f"{int(rng.integers(0, 10000)):04d}")
     for i, uid in enumerate(sorted(ids)):
         role = roles[i % len(roles)] if i < len(roles) else rng.choice(roles, p=w / w.sum())
         first, last = months[0], months[-1]
@@ -46,158 +103,52 @@ def sample_people(cfg: Config, rng, start, end):
             first = months[int(rng.integers(1, len(months) - 1))]          # joiner
         elif r < 0.20:
             last = months[int(rng.integers(0, len(months) - 1))]           # leaver
+        team = [""] * len(months)
+        if rng.random() < 0.25:                                            # on a cross-functional project for some months
+            a = int(rng.integers(0, len(months) - 1))
+            b = int(rng.integers(a + 2, len(months) + 1))
+            team[a:b] = [f"Project {int(rng.integers(cfg.institution['projects']))}"] * (b - a)
         rows.append({"user_id": uid, "employee_name": f"Employee {uid}", "role": role, "first": first, "last": last,
-                     "functional_unit": cfg.role_function[role], "department": cfg.role_function[role]})
-    ppl = pd.DataFrame(rows)
-    ppl["start"] = ppl["first"].dt.start_time
-    ppl["termination"] = ppl["last"].dt.end_time.dt.normalize().where(ppl["last"] < months[-1])
-    return ppl, months
+                     "functional_unit": cfg.role_function[role], "department": cfg.role_function[role], "team_by_month": team})
+    return pd.DataFrame(rows), months
 
 
 def write_sample(raw: Path, cfg: Config):
-    s = cfg.settings["sample"]
+    renew(raw, "Synthetic sample in public-dataset formats for a fictional institution. For pipeline verification only; "
+               "do not report model performance on it.")
+    s = cfg.institution
     rng = np.random.default_rng(s["seed"])
     start = pd.Timestamp(s["start"])
     end = start + pd.Timedelta(weeks=s["weeks"])
-    people, months = sample_people(cfg, rng, start, end)
-    state = simulate_state(people, cfg, start, end, seed=s["seed"] + 1)
-
-    # ---- CERT LDAP monthly snapshots
-    (raw / "cert" / "LDAP").mkdir(parents=True, exist_ok=True)
-    for m in months:
-        cur = people[(people["first"] <= m) & (people["last"] >= m)]
-        out = cur.assign(email=cur.user_id + "@example-lfi.test", projects="", business_unit="1", team="1",
+    who, months = sample_people(cfg, rng, start, end)
+    who["pc"] = [f"PC-{int(x):04d}" for x in rng.choice(9000, len(who), replace=False) + 1000]
+    (raw / "cert" / "LDAP").mkdir(parents=True)                            # monthly directory snapshots
+    ldap = []
+    for k, m in enumerate(months):
+        cur = who[(who["first"] <= m) & (who["last"] >= m)]
+        out = cur.assign(email=cur.user_id + "@example-lfi.test", projects=cur.team_by_month.str[k], business_unit="1", team="1",
                          supervisor="")[["employee_name", "user_id", "email", "role", "projects", "business_unit",
                                          "functional_unit", "department", "team", "supervisor"]]
         out.to_csv(raw / "cert" / "LDAP" / f"{m}.csv", index=False)
+        ldap.append(out.assign(month=m))
+    ldap = pd.concat(ldap, ignore_index=True)
+    people = people_timeline(ldap)
 
-    # ---- workstations
-    people = people.reset_index(drop=True)
-    people["pc"] = [f"PC-{int(x):04d}" for x in rng.choice(9000, len(people), replace=False) + 1000]
-    people["ip"] = [f"10.10.{i // 250}.{i % 250 + 1}" for i in range(len(people))]
-
-    # ---- CERT logon.csv (weekday workstation sessions until termination)
-    days = pd.date_range(start, end - pd.Timedelta(days=1), freq="D")
-    rows = []
+    rows = []                                                              # weekday workstation sessions until termination
+    pcs = dict(zip(who.user_id, who.pc))
     for p in people.itertuples():
-        for d in days:
+        for d in pd.date_range(start, end - pd.Timedelta(days=1), freq="D"):
             if d.weekday() >= 5 or d < p.start or (pd.notna(p.termination) and d > p.termination) or rng.random() > 0.9:
                 continue
-            on = d + pd.Timedelta(minutes=int(rng.integers(450, 570)))
-            off = d + pd.Timedelta(minutes=int(rng.integers(960, 1110)))
+            on, off = d + pd.Timedelta(minutes=int(rng.integers(450, 570))), d + pd.Timedelta(minutes=int(rng.integers(960, 1110)))
             for t, act in ((on, "Logon"), (off, "Logoff")):
-                rows.append({"id": "{" + str(uuid.UUID(int=int(rng.integers(2**63)))).upper()[:23] + "}",
-                             "date": t.strftime("%m/%d/%Y %H:%M:%S"), "user": f"DTAA/{p.user_id}", "pc": p.pc,
-                             "activity": act})
-    (raw / "cert").mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(raw / "cert" / "logon.csv", index=False)
-
-    # ---- crosswalk: LANL-style names for identities and computers
-    ids = state["identities"]
-    lanl_user = {i: f"U{n + 10}@DOM1" for n, i in enumerate(ids.identity)}
-    comps = list(cfg.assets.asset_id) + [f"WS:{pc}" for pc in people.pc]
-    lanl_comp = {a: f"C{n + 100}" for n, a in enumerate(comps)}
-    ip_of = dict(zip(cfg.assets.asset_id, cfg.assets.ip)) | {f"WS:{p.pc}": p.ip for p in people.itertuples()}
-    zone_of = cfg.asset_zone | {f"WS:{pc}": "USER" for pc in people.pc}
-    cw = raw / "crosswalk"
-    cw.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([{"source": "cert", "source_id": i.split(":", 1)[1], "identity": i} for i in ids.identity if i.startswith("U:")]
-                 + [{"source": "lanl", "source_id": u, "identity": i} for i, u in lanl_user.items()]).to_csv(cw / "identities.csv", index=False)
-    pd.DataFrame([{"source": "cert", "host": pc, "asset_id": f"WS:{pc}"} for pc in people.pc]
-                 + [{"source": "lanl", "host": c, "asset_id": a} for a, c in lanl_comp.items()]).to_csv(cw / "hosts.csv", index=False)
-    pd.DataFrame([{"ip": ip, "asset_id": a, "zone": zone_of[a]} for a, ip in ip_of.items()]).to_csv(cw / "ips.csv", index=False)
-    (cw / "meta.json").write_text(f'{{"epoch": "{start}", "netflow_shift_ms": 0}}\n', encoding="utf-8")  # sample times are already aligned
-
-    # ---- server authentications (LANL format) and matching flows (NetFlow v3 format)
-    ev = state["iam_events"]
-    held = {}  # identity -> list of (entitlement, from, to)
-    for r in ev[ev.event.isin(["grant", "revoke"])].itertuples():
-        held.setdefault(r.identity, []).append((r.entitlement, r.time, pd.NaT))
-    disabled = ev[ev.event == "account_disable"].set_index("identity").time.to_dict()
-    pc_of = {f"U:{p.user_id}": f"WS:{p.pc}" for p in people.itertuples()}
-    weeks = pd.date_range(start, end, freq="7D")[:-1]
-    auth, flows = [], []
-    svc_port = {r.service: (r.protocol, int(r.port), int(r.ndpi_id)) for r in cfg.services.itertuples()}
-
-    def flow(t, src, dst, service, size=1.0):
-        proto, port, ndpi = svc_port[service]
-        dur = int(rng.gamma(2.0, 400 * size))
-        ob, ib = int(rng.lognormal(7.5, 1.0) * size), int(rng.lognormal(8.5, 1.2) * size)
-        flows.append({"FLOW_START_MILLISECONDS": int(t.value // 10**6), "FLOW_END_MILLISECONDS": int(t.value // 10**6) + dur,
-                      "IPV4_SRC_ADDR": ip_of.get(src, src), "L4_SRC_PORT": int(rng.integers(*EPH)),
-                      "IPV4_DST_ADDR": ip_of.get(dst, dst), "L4_DST_PORT": port,
-                      "PROTOCOL": 6 if proto == "tcp" else 17, "L7_PROTO": float(ndpi),
-                      "IN_BYTES": ob, "IN_PKTS": max(1, ob // 600), "OUT_BYTES": ib, "OUT_PKTS": max(1, ib // 900),
-                      "TCP_FLAGS": 27 if proto == "tcp" else 0, "FLOW_DURATION_MILLISECONDS": dur,
-                      "Label": 0, "Attack": "Benign"})
-
-    for ident, grants in held.items():
-        kind = ids.set_index("identity").kind[ident]
-        src = pc_of.get(ident, "JUMP-HOST" if kind != "human" else None)
-        if kind != "human":
-            src = "REPORT-SRV" if kind == "ai_agent" else "FILE-SRV"
-        for ent, t_from, _ in grants:
-            asset = cfg.ent_asset[ent]
-            rate = 1.0 if kind != "human" else 0.85
-            for w in weeks:
-                if w + pd.Timedelta(days=7) < t_from or rng.random() > rate:
-                    continue
-                t = w + pd.Timedelta(days=int(rng.integers(0, 5)), minutes=int(rng.integers(480, 1080)))
-                if t < t_from or (ident in disabled and t > disabled[ident]):
-                    continue
-                if cfg.ent_privileged[ent]:
-                    via = "JUMP-HOST"
-                else:
-                    via = src
-                auth.append({"time": int((t - start).total_seconds()), "src_user": lanl_user[ident],
-                             "dst_user": lanl_user[ident], "src_computer": lanl_comp[via if via in lanl_comp else src],
-                             "dst_computer": lanl_comp[asset], "auth_type": "Kerberos", "logon_type": "Network",
-                             "auth_orientation": "LogOn", "outcome": "Success"})
-                # network path for this access, following the zone matrix
-                zsrc, zdst = zone_of[via], zone_of[asset]
-                if cfg.ent_privileged[ent]:
-                    flow(t - pd.Timedelta(seconds=30), src, "JUMP-HOST", "rdp")
-                    flow(t, "JUMP-HOST", asset, "ssh" if zdst in ("DATABASE", "MANAGEMENT") else "rdp")
-                elif zdst == "DATABASE":
-                    front = FRONT[asset]
-                    flow(t, src, front, "https")
-                    flow(t + pd.Timedelta(seconds=1), front, asset, "db-tls")
-                elif zdst == "MANAGEMENT":
-                    flow(t, src, asset, "ldaps")
-                else:
-                    flow(t, src, asset, "smb3" if asset == "FILE-SRV" else "https")
-
-    # background traffic: DNS, directory, internet, web portal, server logs
-    for p in people.itertuples():
-        for w in weeks:
-            if pd.notna(p.termination) and w > p.termination:
-                break
-            for _ in range(2):
-                t = w + pd.Timedelta(days=int(rng.integers(0, 5)), minutes=int(rng.integers(450, 1100)))
-                flow(t, f"WS:{p.pc}", "DNS-SRV", "dns", 0.1)
-                flow(t + pd.Timedelta(seconds=2), f"WS:{p.pc}", "AD-DC", "kerberos", 0.2)
-                flow(t + pd.Timedelta(seconds=5), f"WS:{p.pc}", f"203.0.113.{int(rng.integers(1, 250))}", "https")
-    ip_of.update({f"203.0.113.{i}": f"203.0.113.{i}" for i in range(1, 251)})
-    for w in weeks:
-        for _ in range(40):
-            t = w + pd.Timedelta(minutes=int(rng.integers(0, 7 * 1440)))
-            flow(t, f"198.51.100.{int(rng.integers(1, 250))}", "WEB-PORTAL", "https")
-        for srv in ("PAY-APP", "GL-APP", "LOAN-APP", "TRADE-APP", "FILE-SRV", "REPORT-SRV"):
-            for _ in range(5):
-                flow(w + pd.Timedelta(minutes=int(rng.integers(0, 7 * 1440))), srv, "LOG-SRV", "syslog", 0.2)
-
-    (raw / "lanl").mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(auth).sort_values("time").to_csv(raw / "lanl" / "auth.txt", header=False, index=False)
-    (raw / "netflow").mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(flows).sort_values("FLOW_START_MILLISECONDS").to_csv(raw / "netflow" / "NF-SAMPLE-v3.csv", index=False)
-
-    # ---- institution state
-    iam = raw / "iam"
-    iam.mkdir(parents=True, exist_ok=True)
-    for name, df in state.items():
-        df.to_csv(iam / f"{name}.csv", index=False)
-    (raw / "SAMPLE_DATA_README.txt").write_text(
-        "Synthetic sample in public-dataset formats for a fictional institution. For pipeline testing only; "
-        "do not report model performance on it.\n", encoding="utf-8")
-    return {"people": len(people), "logon_rows": len(rows), "auth_rows": len(auth), "flows": len(flows),
-            "start": str(start.date()), "end": str(end.date())}
+                rows.append({"id": "{" + str(uuid.UUID(int=int(rng.integers(2**63)))).upper()[:23] + "}", "time": t,
+                             "date": t.strftime("%m/%d/%Y %H:%M:%S"), "user": f"DTAA/{p.user_id}", "user_id": p.user_id,
+                             "pc": pcs[p.user_id], "activity": act})
+    logon = pd.DataFrame(rows)
+    logon[["id", "date", "user", "pc", "activity"]].to_csv(raw / "cert" / "logon.csv", index=False)
+    cleartext = [a for a in CLASSIFIED if a in cfg.cleartext_ndpi]
+    return write_institution(
+        raw, cfg, people, project_timeline(ldap), logon, {f"U:{u}": f"WS:{pc}" for u, pc in pcs.items()},
+        draw=lambda ndpi, n: synthetic_flows(ndpi, n, rng), donors=labelled(cleartext + [91, 92], 80, rng, start),
+        corpus=labelled(CLASSIFIED, 1200, rng, start - pd.Timedelta(days=30)), server_log="simulated server logons (LANL auth.txt format)")

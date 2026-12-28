@@ -107,6 +107,9 @@ def detail(cid):
 
 @app.route("/rule/<cid>/decide", methods=["POST"])
 def decide(cid):
+    here = request.host_url.rstrip("/")
+    if request.headers.get("Origin", here) != here:      # a form on another web page must not approve a rule
+        abort(403)
     _, crit = load_catalogue()
     if cid not in crit:          # only catalogue ids reach the file system
         abort(404)

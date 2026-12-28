@@ -9,6 +9,9 @@ threshold) for that topic. Each variant applies one to three edits:
                without the topic's usual keywords, is placed in another section -> conforming
 Removed topics are easy for keyword matching; hollow and relocated ones are the hard cases that test whether a
 reader understands the obligation rather than the vocabulary. Variant 0 is the full policy.
+
+An edit must not be visible in anything but the clause text. A hollow clause therefore keeps the id of the clause it
+replaces, and a relocated one takes the next free number of the section it is moved to.
 """
 import copy
 import json
@@ -75,6 +78,12 @@ def clauses(policy):
             for s in _sections(policy) for c in s.get("clauses", [])]
 
 
+def _next_id(section):
+    """The next free clause id of a section, e.g. POL-VND-02 after POL-VND-01."""
+    prefix, n = section["clauses"][-1]["id"].rsplit("-", 1)
+    return f"{prefix}-{int(n) + 1:02d}"
+
+
 def edit(policy, crit, kind, host_section):
     p = copy.deepcopy(policy)
     sid = TOPIC[crit]
@@ -86,11 +95,11 @@ def edit(policy, crit, kind, host_section):
     if kind == "hollow":
         for s in _sections(p):
             if s["id"] == sid:
-                s["clauses"] = [{"id": f"POL-HOL-{crit.split('-', 1)[1]}", "text": HOLLOW[crit]}]
+                s["clauses"] = [{"id": s["clauses"][0]["id"], "text": HOLLOW[crit]}]
     if kind == "relocated":
         for s in _sections(p):
             if s["id"] == host_section and "clauses" in s:
-                s["clauses"].append({"id": f"POL-REL-{crit.split('-', 1)[1]}", "text": REWORDED[crit]})
+                s["clauses"].append({"id": _next_id(s), "text": REWORDED[crit]})
     return p
 
 
